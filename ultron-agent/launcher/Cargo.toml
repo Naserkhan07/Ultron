@@ -1,0 +1,15 @@
+[package]
+name = "ultron"
+version = "0.1.0"
+edition = "2021"
+
+# Kept apart from the agent, so building it does not build the agent.
+[workspace]
+
+[profile.release]
+strip = true
+opt-level = "z"
+
+[dependencies]
+tao = "0.38.0"
+wry = "0.58.2"

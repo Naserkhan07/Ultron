@@ -1,5 +1,5 @@
 @echo off
-rem Opens Ultron in its own window. Starts the background app first if it is not running
-rem (tray icon near the clock + floating orb; right-click either for options).
-cd /d "%~dp0"
-start "" ".venv\Scripts\pythonw.exe" -m ultron.ultron_desktop --open
+rem Opens Ultron in its own window (the Rust agent in ultron-agent\).
+rem The window starts the agent if it is not already running.
+cd /d "%~dp0ultron-agent"
+start "" "launcher\target\release\ultron.exe" --port 8090

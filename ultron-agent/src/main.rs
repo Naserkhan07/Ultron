@@ -1,0 +1,217 @@
+//! Ultron: a Rust rewrite of the QwenPaw server core.
+
+mod agents;
+mod api;
+mod approvals;
+mod browser;
+mod chat;
+mod context;
+mod cron;
+mod cron_api;
+mod desktop;
+mod mcp;
+mod mcp_api;
+mod media;
+mod office;
+mod office_app;
+mod memory;
+mod screen;
+mod search;
+mod skill_maker;
+mod provider_api;
+mod skill_api;
+mod skills;
+mod speech;
+mod providers;
+mod store;
+mod tools;
+mod web;
+mod winctl;
+mod wire;
+
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
+
+use anyhow::Context;
+use clap::Parser;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Args {
+    #[arg(long, default_value_t = 8088)]
+    port: u16,
+    /// Where this app keeps its own chats and settings.
+    #[arg(long, env = "ULTRON_AGENT_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    /// QwenPaw folder to read agent files from (never written).
+    #[arg(long, env = "QWENPAW_WORKING_DIR")]
+    qwenpaw_dir: Option<PathBuf>,
+    /// QwenPaw folder to read providers from (never written).
+    #[arg(long, env = "QWENPAW_SECRET_DIR")]
+    secret_dir: Option<PathBuf>,
+    /// Folder the agent's tools work in. Defaults to <data-dir>/workspace.
+    #[arg(long, env = "ULTRON_AGENT_WORKSPACE")]
+    workspace: Option<PathBuf>,
+    /// Built web console.
+    #[arg(long, default_value = "console")]
+    console_dir: PathBuf,
+    /// The agent-desktop program. Without it the agent cannot see other apps.
+    #[arg(long, default_value = "tools/agent-desktop.exe")]
+    desktop_exe: PathBuf,
+    /// Speech models: stt/ to listen, tts/ to speak.
+    #[arg(long, default_value = "models")]
+    speech_dir: PathBuf,
+    /// List the configured providers and whether their keys can be read, then exit.
+    #[arg(long)]
+    check: bool,
+}
+
+pub struct App {
+    pub providers: providers::Providers,
+    pub store: Mutex<store::Store>,
+    pub runs: chat::Runs,
+    pub http: reqwest::Client,
+    /// When each provider connection was last opened ahead of time.
+    pub warmed: Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    pub tools: tools::Tools,
+    pub approvals: approvals::Approvals,
+    pub skills: skills::Skills,
+    pub mcp: mcp::Mcp,
+    pub cron: cron::Cron,
+    pub desktop: desktop::Desktop,
+    pub browser: browser::Browser,
+    pub media: media::Media,
+    pub speech: Arc<speech::Speech>,
+}
+
+impl App {
+    /// Claude and Gemini models all take pictures. Others must say they do.
+    pub fn sees_pictures(&self, slot: &providers::ModelSlot) -> bool {
+        let native = self.providers.endpoint_for(slot).is_ok_and(|e| e.protocol != wire::Protocol::OpenAi);
+        native || self.providers.model_info(&slot.provider_id, &slot.model)
+            .is_some_and(|m| m["supports_image"] == true || m["supports_multimodal"] == true)
+    }
+}
+
+impl App {
+    /// Open the connection to a model's provider before the user presses send,
+    /// which saves the DNS and TLS setup on the first reply. No key or chat
+    /// content is sent.
+    pub fn warm(&self, slot: &providers::ModelSlot) {
+        let Ok(endpoint) = self.providers.endpoint(&slot.provider_id) else { return };
+        if !endpoint.url.starts_with("https://") {
+            return;
+        }
+        let mut warmed = self.warmed.lock().unwrap();
+        if warmed.get(&endpoint.url).is_some_and(|at| at.elapsed().as_secs() < 60) {
+            return;
+        }
+        warmed.insert(endpoint.url.clone(), std::time::Instant::now());
+        let request = self.http.head(&endpoint.url);
+        tokio::spawn(async move {
+            let _ = request.send().await;
+        });
+    }
+
+    /// The agent's instruction files (the ones QwenPaw loads by default)
+    /// plus where its tools run.
+    pub fn system_prompt(&self) -> String {
+        let mut parts: Vec<String> = ["AGENTS.md", "SOUL.md", "PROFILE.md"]
+            .iter()
+            .filter_map(|name| std::fs::read_to_string(self.tools.agent_dir.join(name)).ok())
+            .collect();
+        for dir in [&self.tools.agent_dir, &self.tools.workspace] {
+            let path = dir.join("MEMORY.md");
+            // Only real files: a link could point at something private.
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                && let Ok(text) = std::fs::read_to_string(&path)
+            {
+                let note = context::clip(&text, 8_000);
+                parts.push(format!("Long-term memory from {}:\n{note}", path.display()));
+            }
+        }
+        parts.extend(self.skills.prompt());
+        parts.push(agents::prompt());
+        parts.push(format!(
+            "Your working folder is {}. The operating system is {}. Writing files and running \
+             commands need the user's approval. When the user states a lasting preference or \
+             fact, save it with remember; search older notes with memory_search.",
+            self.tools.workspace.display(),
+            std::env::consts::OS,
+        ));
+        parts.join("\n\n")
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let home = dirs::home_dir().context("no home folder")?;
+    let data_dir = args.data_dir.unwrap_or_else(|| home.join(".ultron"));
+    let qwenpaw = args.qwenpaw_dir.unwrap_or_else(|| home.join(".qwenpaw"));
+    let secret = args.secret_dir.unwrap_or_else(|| {
+        let mut name = qwenpaw.clone().into_os_string();
+        name.push(".secret");
+        name.into()
+    });
+    if args.check {
+        providers::Providers::new(secret, &data_dir).report();
+        return Ok(());
+    }
+    anyhow::ensure!(
+        args.console_dir.join("index.html").is_file(),
+        "web console not found in {}; pass --console-dir",
+        args.console_dir.display()
+    );
+    std::fs::create_dir_all(&data_dir)?;
+    anyhow::ensure!(
+        std::fs::canonicalize(&data_dir).ok() != std::fs::canonicalize(&secret).ok(),
+        "--data-dir must not be QwenPaw's secret folder"
+    );
+    let workspace = args.workspace.unwrap_or_else(|| data_dir.join("workspace"));
+    std::fs::create_dir_all(&workspace)?;
+    // Off limits even with approval. The workspace may sit inside the data
+    // folder, so the data folder's files are listed one by one.
+    let mut off_limits = vec![secret.clone()];
+    off_limits.extend(["chats.json", "chats.tmp", "active_model.json", "providers", ".master_key", ".master_key.tmp", "skills.json", "mcp.json", "mcp.tmp", "cron.json", "cron.tmp"].map(|f| data_dir.join(f)));
+
+    let agent_dir = qwenpaw.join("workspaces").join("default");
+    let app = Arc::new(App {
+        browser: browser::Browser::new(&data_dir),
+        providers: providers::Providers::new(secret, &data_dir),
+        store: Mutex::new(store::Store::open(data_dir.join("chats.json")).context("cannot read saved chats")?),
+        runs: Default::default(),
+        warmed: Default::default(),
+        http: reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(20))
+            .read_timeout(std::time::Duration::from_secs(300))
+            .pool_idle_timeout(std::time::Duration::from_secs(600))
+            .build()?,
+        tools: tools::Tools { workspace: workspace.clone(), off_limits, agent_dir: agent_dir.clone() },
+        approvals: Default::default(),
+        speech: Arc::new(speech::Speech::new(args.speech_dir)),
+        media: media::Media { dir: data_dir.join("media") },
+        desktop: desktop::Desktop::new(args.desktop_exe),
+        mcp: mcp::Mcp::new(&agent_dir, &data_dir),
+        cron: cron::Cron::open(&agent_dir, &data_dir).context("cannot read saved tasks")?,
+        skills: skills::Skills::new(agent_dir.clone(), workspace.clone(), &data_dir),
+    });
+
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, args.port));
+    let listener = tokio::net::TcpListener::bind(address)
+        .await
+        .with_context(|| format!("cannot listen on {address}; is another copy running?"))?;
+    println!("Ultron is running at http://{address}/");
+    // Only once the port is ours, so a second copy cannot run tasks twice.
+    cron::start(app.clone());
+    app.speech.warm();
+    axum::serve(listener, api::router(app, &args.console_dir))
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
