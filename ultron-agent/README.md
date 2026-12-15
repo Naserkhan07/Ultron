@@ -1,13 +1,13 @@
 # Ultron (Rust)
 
-A Rust rewrite of the QwenPaw server core. It serves the existing web console,
-with no Python needed.
+The agent behind Ultron. It began as a Rust rewrite of the QwenPaw server core and needs
+no Python.
 
 ## Run
 
-Double-click `Documents\Downloads\Naser\Ultron.exe`. The agent opens in its
-own window (no browser), with every provider and model you have set up. Closing
-the window stops the agent, so scheduled tasks only run while it is open.
+Double-click `Start Ultron.cmd` in the folder above. The agent opens in its own window (no
+browser), with every provider and model you have set up. Closing the window stops the agent,
+so scheduled tasks only run while it is open. To build it first, see the main README.
 
 The window's source is in `launcher/` (`cargo build --release` there). It draws
 with WebView2, which is part of Windows, and runs `target/release/ultron-agent.exe`.

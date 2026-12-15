@@ -157,8 +157,12 @@ void main() {
   float depth = clamp((P.z + 1.2) / 2.4, 0.0, 1.0);
   // light from the upper left: warm lit side, crimson rim on the shadow side
   vec3 n = rot(bd, uYaw, uPitch);
+  // Rounding can make a grain that faces the viewer a little longer than 1. The
+  // power of a negative number is not a number, and the blur would spread that
+  // one pixel into a black square.
+  float edge = max(0.0, 1.0 - abs(n.z));
   float lit = clamp(-0.55 * n.x - 0.5 * n.y + 0.67 * n.z, 0.0, 1.0);
-  float shadow = clamp(0.6 * n.x + 0.45 * n.y - 0.2 * n.z, 0.0, 1.0) * pow(1.0 - abs(n.z), 1.5);
+  float shadow = clamp(0.6 * n.x + 0.45 * n.y - 0.2 * n.z, 0.0, 1.0) * pow(edge, 1.5);
   float solid = 1.0 - 0.65 * T;
   float w = (0.05 + 0.75 * pow(lit, 1.4) * solid + 0.35 * depth * depth * (1.0 - solid)) * (0.55 + 0.45 * pbright);
   w *= (1.0 - 0.55 * lag * T) * uBright * (1.0 + 0.5 * uAmp + 0.35 * uHeat) * 0.62;
@@ -169,7 +173,7 @@ void main() {
   float ew = en * exp(-pow(r_ / (0.62 + 0.18 * T), 2.0)) * arms * arms * arms * (0.35 + 0.65 * depth);
   ew += uFlush * (0.25 + 0.75 * lit) * (0.5 + 0.5 * sin(4.0 * bd.y - 3.0 * bd.x + 6.0 * th));
   ew *= (0.55 + 0.45 * pbright) * 1.6 * (1.0 - 0.4 * lag * T);
-  float rim = (shadow * 0.55 + 0.25 * pow(1.0 - abs(n.z), 5.0)) * (1.0 - ri) * (1.0 + 1.5 * ripple) * 0.5;
+  float rim = (shadow * 0.55 + 0.25 * pow(edge, 5.0)) * (1.0 - ri) * (1.0 + 1.5 * ripple) * 0.5;
   vW = vec4(w, 0.0, rim, ew) * uGain;
   place(P, 1.0);
 }`;
@@ -178,7 +182,10 @@ const ADD_FS = `#version 300 es
 precision highp float;
 in vec4 vW;
 out vec4 o;
-void main() { o = vW; }`;
+void main() {
+  if (!(dot(vW, vW) < 1e8)) discard;   // never let a broken value into the light buffer
+  o = vW;
+}`;
 
 // synapse strands, pulses and neurons, positioned on the CPU: (x px, y px, density, heat)
 const POINT_VS = `#version 300 es
