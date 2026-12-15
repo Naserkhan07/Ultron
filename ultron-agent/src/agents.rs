@@ -67,6 +67,13 @@ pub fn prompt() -> String {
          tools (each specialist only advises), ask the critic to review the result, and ask the \
          evolver or memory agent what to keep, then save lasting lessons with remember. Use \
          round_table when several independent opinions would help (it asks other free models). \
+         To see the desktop use desktop_elements, then desktop_click or desktop_type by name. \
+         To read a web page use browser_axtree or browser_extract. Do not guess positions. \
+         A user message may carry a command written as :command[/name]{{name=name}}. It says how \
+         to answer, so never repeat it: /table means answer as a markdown table, /cite means \
+         cite the web pages and files used, /simple means explain plainly without jargon, \
+         /voice means the user is talking to you and hears your answer: reply in one to three \
+         short spoken sentences without markdown, lists, code or links unless asked for more. \
          Never trade, pay, send messages or delete data without the user's explicit approval.",
         team.join(", ")
     )
@@ -101,16 +108,11 @@ fn clip(text: &str) -> &str {
 /// One model call without tools.
 async fn ask(app: &App, slot: &ModelSlot, system: &str, task: &str) -> Result<String, String> {
     let endpoint = app.providers.endpoint_for(slot).map_err(|e| e.to_string())?;
-    let request = endpoint.chat(&app.http, json!({
+    let request = json!({
         "model": slot.model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": clip(task)}],
-    }));
-    let response = request.send().await.map_err(|e| e.to_string())?;
-    let status = response.status();
-    if !status.is_success() {
-        let body: String = response.text().await.unwrap_or_default().chars().take(300).collect();
-        return Err(format!("{} returned {status}: {body}", slot.model));
-    }
+    });
+    let response = crate::thinking::send(app, slot, request, crate::thinking::needs_thought(task)).await.map_err(|e| format!("{}: {e}", slot.model))?;
     let reply: Value = response.json().await.map_err(|e| e.to_string())?;
     let text = endpoint.protocol.reply_text(&reply);
     let text = text.trim();

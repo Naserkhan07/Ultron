@@ -23,6 +23,22 @@ Then open http://127.0.0.1:8090/ and pick a model in the model menu.
 
 `cargo run --release -- --check` lists your providers without printing keys.
 
+## Interface
+
+`ui/` holds the interface, made with [assistant-ui](https://github.com/assistant-ui/assistant-ui)
+(MIT, see `ui/LICENSE.assistant-ui`). `npm install` and `npm run build` there write it to
+`console/`, which the agent serves. Node is needed only for that build.
+
+**Thinking.** Long thinking is slow and counts against a provider's limit, so the model thinks
+only when a question needs it (sums, code, plans, comparisons). The switch under the message
+box turns it off completely. Models that cannot stop are told to keep it short
+(`src/thinking.rs`).
+
+**Voice.** The microphone button writes your words into the message box while you talk.
+Voice Mode (sidebar, or Alt+Shift+V) is hands-free: it listens, answers aloud and listens
+again. Speech is recognised and spoken on this computer; the words go to the model you chose.
+The orb in `ui/src/voice/` is the one from Open Ultron's `frontend/` (Apache-2.0).
+
 ## Data
 
 | Folder | Access | Holds |
@@ -34,7 +50,7 @@ Then open http://127.0.0.1:8090/ and pick a model in the model menu.
 
 Chats made in QwenPaw are not imported.
 
-`console/` is a copy of QwenPaw's built web console (Apache-2.0).
+`console/` is the built interface.
 
 ## What works
 
@@ -62,6 +78,8 @@ on (see Scheduled tasks for tasks with it off).
 | Fetch a web page | yes |
 | Web search | no |
 | Look at or operate a desktop app | yes, even with tool safety off |
+| Open, click or type in Ultron's own browser | yes, even with tool safety off |
+| Read the page open in that browser | no |
 
 - An unanswered request is denied after 5 minutes, and Stop cancels it.
 - Each approval covers one call. Nothing is remembered.
@@ -215,7 +233,7 @@ Most of the wait for a reply is the model itself.
 
 In rough order of usefulness:
 
-1. Browser control, showing screenshots to the model, tools that send media back, agent-to-agent tools
+1. Tools that send media back, agent-to-agent tools
 2. Creating and installing skills, meaning-based memory search
 3. The Inbox, the heartbeat check-in and other settings pages
 4. Old `.doc`, `.xls` and `.ppt` files

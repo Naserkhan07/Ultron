@@ -15,7 +15,6 @@ mod media;
 mod office;
 mod office_app;
 mod memory;
-mod screen;
 mod search;
 mod skill_maker;
 mod provider_api;
@@ -24,6 +23,8 @@ mod skills;
 mod speech;
 mod providers;
 mod store;
+mod thinking;
+mod toolbox;
 mod tools;
 mod web;
 mod winctl;
@@ -83,6 +84,8 @@ pub struct App {
     pub cron: cron::Cron,
     pub desktop: desktop::Desktop,
     pub browser: browser::Browser,
+    pub toolbox: toolbox::Toolbox,
+    pub thinking: thinking::Thinking,
     pub media: media::Media,
     pub speech: Arc<speech::Speech>,
 }
@@ -176,11 +179,13 @@ async fn main() -> anyhow::Result<()> {
     // Off limits even with approval. The workspace may sit inside the data
     // folder, so the data folder's files are listed one by one.
     let mut off_limits = vec![secret.clone()];
-    off_limits.extend(["chats.json", "chats.tmp", "active_model.json", "providers", ".master_key", ".master_key.tmp", "skills.json", "mcp.json", "mcp.tmp", "cron.json", "cron.tmp"].map(|f| data_dir.join(f)));
+    off_limits.extend(["chats.json", "chats.tmp", "active_model.json", "providers", ".master_key", ".master_key.tmp", "skills.json", "mcp.json", "mcp.tmp", "cron.json", "cron.tmp", "tools.json", "thinking.json", "browser"].map(|f| data_dir.join(f)));
 
     let agent_dir = qwenpaw.join("workspaces").join("default");
     let app = Arc::new(App {
-        browser: browser::Browser::new(&data_dir),
+        browser: browser::Browser::new(&data_dir, args.port),
+        toolbox: toolbox::Toolbox::open(data_dir.join("tools.json")),
+        thinking: thinking::Thinking::open(data_dir.join("thinking.json")),
         providers: providers::Providers::new(secret, &data_dir),
         store: Mutex::new(store::Store::open(data_dir.join("chats.json")).context("cannot read saved chats")?),
         runs: Default::default(),

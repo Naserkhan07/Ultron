@@ -23,6 +23,8 @@ pub struct Chat {
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
     pub model: Option<ModelSlot>,
     #[serde(default)]
     pub messages: Vec<Value>,
@@ -39,6 +41,20 @@ fn chat_source() -> String {
 }
 
 impl Chat {
+    /// Forget a message and everything after it, to ask again from there.
+    /// False if the chat has no such message.
+    pub fn rewind(&mut self, message_id: &str) -> bool {
+        let Some(at) = self.messages.iter().position(|m| m["id"] == message_id) else { return false };
+        self.messages.truncate(at);
+        // A summary that covers forgotten messages would bring them back.
+        let kept = |s: &Summary| self.messages.iter().any(|m| m["id"] == s.keep_from.as_str());
+        if !self.summary.as_ref().is_some_and(kept) {
+            self.summary = None;
+        }
+        self.updated_at = now();
+        true
+    }
+
     /// The chat summary the console lists (no messages).
     pub fn spec(&self, running: bool) -> Value {
         json!({
@@ -47,7 +63,7 @@ impl Chat {
             "created_at": self.created_at, "updated_at": self.updated_at,
             "last_finished_at": if running { Value::Null } else { json!(self.updated_at) },
             "meta": {}, "status": if running { "running" } else { "idle" },
-            "pinned": self.pinned, "archived_at": null, "archived": false,
+            "pinned": self.pinned, "archived_at": null, "archived": self.archived, "model": self.model,
             "source": self.source, "group_id": "default",
             "parent_session_id": null, "root_session_id": null, "parent_chat_id": null,
             "fork_name_root_id": self.id, "fork_turn_id": null, "fork_turn_seq": null,
@@ -108,6 +124,7 @@ impl Store {
                 created_at: now(),
                 updated_at: now(),
                 pinned: false,
+                archived: false,
                 model: None,
                 messages: Vec::new(),
                 summary: None,
@@ -115,5 +132,22 @@ impl Store {
             },
         );
         id
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewinds_and_drops_a_summary_of_forgotten_messages() {
+        let mut store = Store { path: std::env::temp_dir().join(format!("ultron-store-{}.json", uuid::Uuid::new_v4())), chats: vec![] };
+        let id = store.find_or_create("s", "u", "c", "t");
+        let chat = store.get_mut(&id).unwrap();
+        chat.messages = ["a", "b", "c"].map(|id| json!({"id": id})).to_vec();
+        chat.summary = Some(Summary { text: "x".into(), keep_from: "a".into() });
+        assert!(!chat.rewind("zzz"));
+        assert!(chat.rewind("c") && chat.messages.len() == 2 && chat.summary.is_some());
+        assert!(chat.rewind("a") && chat.messages.is_empty() && chat.summary.is_none());
     }
 }

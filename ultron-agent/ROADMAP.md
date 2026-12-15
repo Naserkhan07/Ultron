@@ -12,10 +12,13 @@ credited.
 | Models working together on one task ("round tables") | KevRojo/Dulus | `round_table`: the active model plus up to two free models from other providers answer in parallel |
 | Long-term memory, skills, scheduled tasks, approvals | QwenPaw, hermes-agent | already ported (`memory.rs`, `skills.rs`, `cron.rs`, `approvals.rs`) |
 | Desktop control of native apps | agent-desktop, Windows-Use | `desktop.rs` drives `tools/agent-desktop.exe`; every action asks |
-| Free models only | OpenCode console, awesome-free-models | model picker shows only free and local models |
+| Every configured model, free ones marked | OpenCode console, awesome-free-models | model picker with search, a Free tab and one tab per provider |
 | Local speech in and out | WhisperLiveKit, Open Ultron | `speech.rs` (Moonshine + Supertonic through sherpa-onnx) |
 | Approvals streamed to the UI | ag-ui | approval cards in the console |
-| Screen reading | Open Ultron, openhuman | `src/screen.rs`: `look_at_screen` captures every monitor (Windows GDI), scales it to 1600 px, and a free vision model reads it; asks every time |
+| Reading the desktop without screenshots | Windows accessibility tree, through agent-desktop | `desktop_elements`, `desktop_click`, `desktop_type`: controls by name, with role, value, state and position. The screenshot tool was removed |
+| Browser control | atomic-agent, OpenHuman | `src/browser.rs`: its own Chrome/Edge profile over DevTools. `browser_axtree` and `browser_extract` read the page's structure; `browser` acts and asks first. Password and card fields are refused |
+| Choosing tools | | `src/toolbox.rs`: every tool can be switched off in the composer |
+| Interface | assistant-ui/assistant-ui (MIT) | `ui/`: assistant-ui's own components, built with Vite into `console/` |
 | Windows control at the window, pixel and key level | Jeomon/Windows-Use (MIT) | `src/winctl.rs`, the `windows` tool: list/focus/minimize/maximize/restore/move/resize/close windows; click, double/right/middle click, move, drag, scroll; type text; press shortcuts; new/next/previous/close virtual desktop; wait; screen size. Everything but wait and screen size asks |
 | Memory recalled before every turn, with citations | tinyhumansai/openhuman | `memory::recall` adds matching notes (file:line) to each turn |
 
@@ -41,9 +44,9 @@ Its ideas are re-built here instead.
 | OpenHuman | Ultron |
 |---|---|
 | Agent loop, tools, MCP, skills, cron, approvals | yes |
-| Local models and many providers, model choice | yes (free models only, by choice) |
+| Local models and many providers, model choice | yes |
 | Memory recalled every turn with citations | yes (word match; no embeddings yet) |
-| Browser and desktop control | desktop yes; a real browser driver is next |
+| Browser and desktop control | yes, both by structure, without screenshots |
 | Voice: dictation, spoken replies | mic button and read-aloud; no live interruptible voice agent yet |
 | Search engines, Deep Research | one search service; more engines not yet |
 | Token compression for large tool output (RLM) | large output is cut, not compressed or searchable yet |
@@ -57,7 +60,6 @@ Its ideas are re-built here instead.
 ## Next, in order
 
 2. **Push-to-talk and wake word** (openless, Open Ultron): a global hotkey in the launcher, recording with `cpal`, transcribed by the local speech model.
-3. **Browser automation** (atomic-agent): drive Edge through the DevTools protocol from Rust (`chromiumoxide`), every action approved.
 4. **Agent trail** (agenttrail): a page listing each run's plan, tool calls and file edits from the saved chats.
 5. **Self-improvement loop** (google-research/harness2): the Evolver's suggestions saved as versioned skill and prompt changes the user accepts.
 6. **Uptime checks** (uptime-kuma): a scheduled-task template that checks sites and reports.

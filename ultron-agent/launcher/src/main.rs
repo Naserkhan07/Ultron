@@ -94,9 +94,11 @@ fn window(url: &str, data: &Path, mut agent: Option<Child>, problem: Option<Stri
 
 /// Runs the agent without a window and waits until it answers.
 fn start(args: &[String], data: &Path, port: u16) -> Result<Child, String> {
-    // The folder the agent was built in, so this program can be moved anywhere.
-    let home = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
+    // The agent's folder is the one around this program, so the whole project
+    // can be moved; the folder it was built in is the fallback.
+    let here = std::env::current_exe().unwrap_or_default();
+    let home = here.ancestors().find(|dir| dir.join("target").join("release").join("ultron-agent.exe").is_file())
+        .or(Path::new(env!("CARGO_MANIFEST_DIR")).parent())
         .ok_or("cannot find the agent's folder")?;
     let agent = home.join("target").join("release").join("ultron-agent.exe");
     std::fs::create_dir_all(data).map_err(|e| format!("cannot make {}: {e}", data.display()))?;

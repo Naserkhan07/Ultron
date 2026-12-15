@@ -1,0 +1,95 @@
+//! Which of Ultron's own tools are switched on. The user chooses in the
+//! interface; a tool that is off is neither offered to the model nor run.
+
+use std::{collections::BTreeSet, fs, path::PathBuf, sync::Mutex};
+
+use serde_json::{Value, json};
+
+use crate::{App, agents, browser, desktop, tools, winctl};
+
+pub struct Toolbox {
+    path: PathBuf,
+    off: Mutex<BTreeSet<String>>,
+}
+
+impl Toolbox {
+    pub fn open(path: PathBuf) -> Self {
+        let off = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Self { path, off: Mutex::new(off) }
+    }
+
+    pub fn is_on(&self, name: &str) -> bool {
+        !self.off.lock().unwrap().contains(name)
+    }
+
+    pub fn set(&self, name: &str, on: bool) -> std::io::Result<()> {
+        let mut off = self.off.lock().unwrap();
+        let mut next = off.clone();
+        if on {
+            next.remove(name);
+        } else {
+            next.insert(name.to_string());
+        }
+        fs::write(&self.path, serde_json::to_vec_pretty(&next)?)?;
+        *off = next;
+        Ok(())
+    }
+}
+
+/// Every tool Ultron brings itself, whether on or off.
+pub fn all(app: &App) -> Vec<Value> {
+    let mut list = tools::definitions().as_array().cloned().unwrap_or_default();
+    list.extend(agents::definitions());
+    list.push(winctl::definition());
+    list.extend(browser::definitions());
+    if app.desktop.available() {
+        list.extend(desktop::Desktop::definitions());
+        list.push(desktop::Desktop::definition());
+    }
+    list
+}
+
+pub fn name(definition: &Value) -> &str {
+    definition["function"]["name"].as_str().unwrap_or_default()
+}
+
+fn group(name: &str) -> &'static str {
+    match name {
+        _ if browser::is_browser_tool(name) => "Browser",
+        "web_search" | "web_fetch" => "Web",
+        _ if name.starts_with("desktop") || name == winctl::NAME => "Desktop",
+        _ if agents::is_agent_tool(name) => "Agent team",
+        "remember" | "memory_search" | "make_skill" => "Memory and skills",
+        "execute_shell_command" | "get_current_time" => "System",
+        _ => "Files",
+    }
+}
+
+/// The list the interface shows.
+pub fn view(app: &App) -> Value {
+    all(app)
+        .iter()
+        .map(|d| {
+            let name = name(d);
+            json!({"name": name, "description": d["function"]["description"], "group": group(name),
+                   "enabled": app.toolbox.is_on(name)})
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remembers_what_is_off() {
+        let path = std::env::temp_dir().join(format!("ultron-toolbox-{}.json", uuid::Uuid::new_v4()));
+        let toolbox = Toolbox::open(path.clone());
+        assert!(toolbox.is_on("browser"));
+        toolbox.set("browser", false).unwrap();
+        assert!(!Toolbox::open(path.clone()).is_on("browser"));
+        toolbox.set("browser", true).unwrap();
+        assert!(Toolbox::open(path.clone()).is_on("browser"));
+        fs::remove_file(path).unwrap();
+    }
+}

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     extract::{Path, Query, Request, State},
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -203,9 +203,26 @@ async fn update_chat(State(app): AppState, Path(id): Path<String>, Json(body): J
     if let Some(pinned) = body["pinned"].as_bool() {
         chat.pinned = pinned;
     }
+    if let Some(archived) = body["archived"].as_bool() {
+        chat.archived = archived;
+    }
     let spec = chat.spec(busy);
     store.save();
     Json(spec).into_response()
+}
+
+/// Drop a message and what follows it, for editing it or asking again.
+async fn rewind_chat(State(app): AppState, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    if running(&app, &id) {
+        return fail(StatusCode::CONFLICT, "This chat is still answering");
+    }
+    let mut store = app.store.lock().unwrap();
+    let Some(chat) = store.get_mut(&id) else { return not_found() };
+    if !chat.rewind(body["message_id"].as_str().unwrap_or_default()) {
+        return not_found();
+    }
+    store.save();
+    Json(json!({"success": true})).into_response()
 }
 
 fn remove_chats(app: &App, ids: &[&str]) {
@@ -330,6 +347,37 @@ async fn set_chat_model(State(app): AppState, Path(id): Path<String>, Json(slot)
     Json(model_view(&app, slot)).into_response()
 }
 
+async fn list_tools(State(app): AppState) -> Json<Value> {
+    Json(crate::toolbox::view(&app))
+}
+
+async fn thinking_view(State(app): AppState) -> Json<Value> {
+    Json(app.thinking.view())
+}
+
+async fn set_thinking(State(app): AppState, Json(body): Json<Value>) -> Response {
+    let Some(off) = body["off"].as_bool() else {
+        return fail(StatusCode::UNPROCESSABLE_ENTITY, "off must be true or false");
+    };
+    match app.thinking.set(off) {
+        Ok(()) => Json(app.thinking.view()).into_response(),
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+async fn switch_tool(State(app): AppState, Path(name): Path<String>, Json(body): Json<Value>) -> Response {
+    let Some(on) = body["enabled"].as_bool() else {
+        return fail(StatusCode::UNPROCESSABLE_ENTITY, "enabled must be true or false");
+    };
+    if !crate::toolbox::all(&app).iter().any(|d| crate::toolbox::name(d) == name) {
+        return not_found();
+    }
+    match app.toolbox.set(&name, on) {
+        Ok(()) => Json(crate::toolbox::view(&app)).into_response(),
+        Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 /// Answers for console features that are not ported: enough to render the UI.
 fn stubs(app: &App) -> Router<Arc<App>> {
     let workspace = app.tools.workspace.display().to_string();
@@ -392,9 +440,13 @@ pub fn router(app: Arc<App>, console_dir: &std::path::Path) -> Router {
         .route("/chats/batch-delete", post(delete_chats))
         .route("/chats/{id}", get(get_chat).put(update_chat).delete(delete_chat))
         .route("/chats/{id}/messages", get(chat_messages))
+        .route("/chats/{id}/rewind", post(rewind_chat))
         .route("/chats/{id}/status", get(chat_status))
         .route("/chats/{id}/thinking", get(chat_thinking))
         .route("/chats/{id}/model", put(set_chat_model))
+        .route("/tools", get(list_tools))
+        .route("/thinking", get(thinking_view).put(set_thinking))
+        .route("/tools/{name}", put(switch_tool))
         .route("/models", get(list_models))
         .route("/models/active", put(set_active).get(get_active))
         .merge(provider_api::routes())
@@ -418,7 +470,16 @@ pub fn router(app: Arc<App>, console_dir: &std::path::Path) -> Router {
         .nest("/api", api)
         .fallback_service(files)
         .layer(middleware::from_fn(local_only))
+        .layer(middleware::from_fn(check_for_update))
         .with_state(app)
+}
+
+/// Make the window ask for the page each time, so an update shows at once.
+/// An unchanged file is answered with a short "not modified".
+async fn check_for_update(request: Request, next: Next) -> Response {
+    let mut reply = next.run(request).await;
+    reply.headers_mut().entry(header::CACHE_CONTROL).or_insert(HeaderValue::from_static("no-cache"));
+    reply
 }
 
 #[cfg(test)]

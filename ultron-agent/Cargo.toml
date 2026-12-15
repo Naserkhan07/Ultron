@@ -15,7 +15,6 @@ fernet = { version = "0.2", default-features = false, features = ["rustcrypto"] 
 futures-util = "0.3"
 hex = "0.4"
 base64 = "0.22"
-png = "0.17"
 tokio-tungstenite = "0.26"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
 serde = { version = "1", features = ["derive"] }
@@ -33,7 +32,7 @@ pdf-extract = "0.12.1"
 sherpa-onnx = "2.0.4"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse"] }
 
 [profile.release]
 lto = true

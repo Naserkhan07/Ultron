@@ -23,7 +23,7 @@ pub fn needs_approval(args: &Value) -> bool {
 
 pub fn definition() -> Value {
     json!({"type": "function", "function": {"name": NAME,
-        "description": "Control Windows directly: list, focus, minimize, maximize, restore, move, resize or close windows; click, double-click, right-click, move, drag or scroll the mouse at screen pixels; type text; press shortcuts like ctrl+c or win+d; create, switch or close virtual desktops; wait. Pixels are real screen pixels (use screen_size, and convert picture coordinates from look_at_screen with the scale it reports). Prefer the desktop tool to press named buttons; use this for windows, shortcuts and spots without a name.",
+        "description": "Control Windows directly: list, focus, minimize, maximize, restore, move, resize or close windows; click, double-click, right-click, move, drag or scroll the mouse at screen pixels; type text; press shortcuts like ctrl+c or win+d; create, switch or close virtual desktops; wait. Never guess pixels: take positions from desktop_elements. Prefer desktop_click and desktop_type for anything with a name; use this for windows, shortcuts, scrolling and dragging.",
         "parameters": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ACTIONS},
             "window": {"type": "string", "description": "Part of a window's title (focus, minimize, maximize, restore, move_resize, close_window)"},
@@ -221,6 +221,10 @@ mod native {
         unsafe {
             if window.minimized {
                 let _ = ShowWindow(window.hwnd, SW_RESTORE);
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                if IsIconic(window.hwnd).as_bool() {
+                    return Err(format!("'{}' stays minimized; the user must open it", window.title));
+                }
             }
             // Windows only lets the program the user last used take the
             // foreground; a tap of Alt counts as that.
