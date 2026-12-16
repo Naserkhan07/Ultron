@@ -34,6 +34,11 @@ only when a question needs it (sums, code, plans, comparisons). The switch under
 box turns it off completely. Models that cannot stop are told to keep it short
 (`src/thinking.rs`).
 
+**Better listening.** `models/stt` holds a small speech recogniser. A bigger one makes about half
+as many mistakes with Indian English in a noisy room. To use it, unpack
+[moonshine-base-en-quantized](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-en-quantized-2026-02-27.tar.bz2)
+(106 MB) into `models/stt-base`, so that `models/stt-base/encoder_model.ort` exists.
+
 **Voice.** The microphone button writes your words into the message box while you talk.
 Voice Mode (sidebar, or Alt+Shift+V) is hands-free: it listens, answers aloud and listens
 again. Speech is recognised and spoken on this computer; the words go to the model you chose.

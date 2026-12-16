@@ -14,6 +14,23 @@ const STOP = /^(ok(ay)?[ ,]+)?(ultron[ ,]+)?(stop|wait|hold on|enough|quiet|shut
 /** What the recogniser tends to make of a cough or a click. */
 const NOISE = /^(you|thank you|thanks|bye|uh|um|hm+)[ .!]*$/i;
 
+/** Quiet after your last words before Ultron answers. Pauses to think are short;
+ * one that comes in the middle of a sentence is given longer. */
+const DONE_MS = 1500;
+const UNFINISHED_MS = 3000;
+const UNFINISHED =
+  /(,|\b(and|or|but|so|because|then|if|when|while|that|which|to|of|for|from|with|in|on|at|by|the|a|an|my|your|is|are|was|like|also|about|um|uh|aur|ki|ke|ka|toh|lekin))[ .…]*$/i;
+/** Adding to a question this soon after it was sent makes it one question. */
+const ADD_MS = 6000;
+
+/** Two pieces of speech as one text. A pause in mid-sentence is heard as a full stop. */
+const joined = (before: string, text: string) => {
+  if (!before) return text;
+  if (!UNFINISHED.test(before)) return `${before} ${text}`;
+  const next = /^I\b/.test(text) ? text : text.charAt(0).toLowerCase() + text.slice(1);
+  return `${before.replace(/[ .…]+$/, "")} ${next}`;
+};
+
 const wordsOf = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
 
 /** Whether the microphone most likely heard Ultron's own voice. */
@@ -62,6 +79,33 @@ export function VoicePage({
   const ears = useRef<Ears | undefined>(undefined);
   const said = useRef({ text: "", until: 0 });
   const asked = useRef(new Set<string>());
+  // What you said so far, and the wait for you to go on.
+  const [draft, setDraft] = useState("");
+  const collected = useRef("");
+  const wait = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const sent = useRef({ text: "", at: 0 });
+
+  const collect = (text: string) => {
+    collected.current = text;
+    setDraft(text);
+  };
+  const hold = () => clearTimeout(wait.current);
+  const send = () => {
+    hold();
+    const text = collected.current.trim();
+    if (!text) return;
+    collect("");
+    setLive("");
+    setProblem(undefined);
+    setQueued(text);
+  };
+  const sendNow = useRef(send);
+  sendNow.current = send;
+  const waitForMore = () => {
+    hold();
+    if (!collected.current) return;
+    wait.current = setTimeout(() => sendNow.current(), UNFINISHED.test(collected.current) ? UNFINISHED_MS : DONE_MS);
+  };
 
   const mouth = useMemo(
     () =>
@@ -96,23 +140,36 @@ export function VoicePage({
 
   // What was heard is judged by what Ultron is doing at that moment.
   const hear = (text: string, finished: boolean) => {
-    if (!text) return setLive("");
+    if (!text) {
+      setLive("");
+      if (finished) waitForMore();
+      return;
+    }
     const talking = mouth.busy;
     if ((talking || Date.now() < said.current.until) && isEcho(text, said.current.text)) return setLive("");
     if (STOP.test(text)) {
       if (talking || turn) interrupt();
+      hold();
+      collect("");
       return setLive("");
     }
-    // While Ultron works in silence only "stop" counts, so noise in the room
-    // cannot break off a task.
-    if (turn && !talking) return;
+    // You went on after a pause and Ultron has done nothing yet: take the
+    // question back and make it one. Later only "stop" counts, so that noise
+    // in the room cannot break off a task.
+    if (turn && !talking) {
+      const early = Date.now() - sent.current.at < ADD_MS && !answer && !acted;
+      if (!early || wordsOf(text).length < 2) return;
+      const before = sent.current.text;
+      interrupt();
+      collect(before);
+    }
     if (talking && wordsOf(text).length >= 2) interrupt();
     else if (talking) return;
+    hold();
     if (!finished) return setLive(text);
     setLive("");
-    if (NOISE.test(text)) return;
-    setProblem(undefined);
-    setQueued((old) => (old ? `${old} ${text}` : text));
+    if (!NOISE.test(text)) collect(joined(collected.current, text));
+    waitForMore();
   };
   const hearNow = useRef(hear);
   hearNow.current = hear;
@@ -122,7 +179,8 @@ export function VoicePage({
     setMicrophone("opening");
     try {
       ears.current = await openEars({
-        pauseMs: 1100,
+        pauseMs: 800,
+        onStart: () => hold(),
         onLive: (text) => hearNow.current(text, false),
         onSentence: (text) => hearNow.current(text, true),
         onError: (error) => setProblem(`That could not be understood: ${error.message}`),
@@ -138,10 +196,12 @@ export function VoicePage({
   }, [flash]);
 
   const deafen = useCallback(() => {
+    hold();
     ears.current?.close();
     ears.current = undefined;
     setMicrophone("off");
     setLive("");
+    collect("");
   }, []);
 
   // Opening this page is asking to talk, so it listens at once.
@@ -159,6 +219,7 @@ export function VoicePage({
   useEffect(() => {
     if (!queued || isRunning) return;
     setQueued(undefined);
+    sent.current = { text: queued, at: Date.now() };
     said.current = { text: "", until: 0 };
     setTurn({ started: false, spoken: 0, finished: false });
     aui.thread.append({ role: "user", content: [{ type: "text", text: SPOKEN + queued }] });
@@ -168,6 +229,7 @@ export function VoicePage({
   const asking = messages.findLastIndex((m) => m.role === "user");
   const answers = turn && (turn.started || isRunning) ? messages.slice(asking + 1) : [];
   const answer = answers.flatMap((m) => m.content.flatMap((p) => (p.type === "text" ? [p.text] : []))).join("\n");
+  const acted = answers.some((m) => m.content.some((p) => p.type === "tool-call"));
   const status = answers[answers.length - 1]?.status;
   const failure = status?.type === "incomplete" && status.reason === "error" ? String(status.error) : undefined;
 
@@ -226,6 +288,10 @@ export function VoicePage({
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || (e.target as HTMLElement).closest?.("input, textarea, [role=menu], [role=dialog]")) return;
       if (e.key === "Escape") onClose();
+      else if (e.key === "Enter" && collected.current) {
+        e.preventDefault();
+        sendNow.current();
+      }
       else if (e.code === "Space" && !(e.target as HTMLElement).closest?.("button:not([data-orb]), a")) {
         e.preventDefault();
         if (!e.repeat) pressNow.current();
@@ -313,8 +379,8 @@ export function VoicePage({
               </div>
             </div>
           ))
-        ) : live || queued ? (
-          <p className="text-xl leading-relaxed text-balance">{queued ? `${queued} ${live}` : live}</p>
+        ) : live || queued || draft ? (
+          <p className="text-xl leading-relaxed text-balance">{[queued, draft, live].filter(Boolean).join(" ")}</p>
         ) : (
           <>
             {busy || speaking ? <p className="text-muted-foreground line-clamp-2 text-sm">{questionText}</p> : null}
@@ -324,7 +390,8 @@ export function VoicePage({
               </p>
             ) : (
               <p className="text-muted-foreground text-sm">
-                Just start talking. Say “stop” or talk over Ultron to interrupt. Space turns the microphone on and off.
+                Just start talking. Ultron answers once you have finished; Enter sends at once. Say “stop” or talk over it to
+                interrupt. Space turns the microphone on and off.
               </p>
             )}
           </>

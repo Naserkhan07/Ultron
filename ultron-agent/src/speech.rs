@@ -1,4 +1,4 @@
-//! Speech to text (Moonshine tiny) and text to speech (Supertonic), both run
+//! Speech to text (Moonshine base if it is there, else tiny) and text to speech (Supertonic), both run
 //! on this computer through sherpa-onnx. Nothing is sent anywhere.
 
 use std::{
@@ -64,8 +64,14 @@ impl Speech {
         Some(self.dir.join(name).to_string_lossy().into_owned())
     }
 
+    /// The bigger recogniser understands accents and noisy rooms much better.
+    /// It is over GitHub's size limit, so a copy from there has only the small one.
+    fn ears_dir(&self) -> &'static str {
+        if self.dir.join("stt-base/decoder_model_merged.ort").is_file() { "stt-base" } else { "stt" }
+    }
+
     pub fn can_listen(&self) -> bool {
-        self.dir.join("stt/encoder_model.ort").is_file()
+        self.dir.join(self.ears_dir()).join("encoder_model.ort").is_file()
     }
 
     pub fn can_speak(&self) -> bool {
@@ -79,9 +85,9 @@ impl Speech {
             }
             let mut config = OfflineRecognizerConfig::default();
             config.model_config.num_threads = THREADS;
-            config.model_config.moonshine.encoder = self.file("stt/encoder_model.ort");
-            config.model_config.moonshine.merged_decoder = self.file("stt/decoder_model_merged.ort");
-            config.model_config.tokens = self.file("stt/tokens.txt");
+            config.model_config.moonshine.encoder = self.file(&format!("{}/encoder_model.ort", self.ears_dir()));
+            config.model_config.moonshine.merged_decoder = self.file(&format!("{}/decoder_model_merged.ort", self.ears_dir()));
+            config.model_config.tokens = self.file(&format!("{}/tokens.txt", self.ears_dir()));
             OfflineRecognizer::create(&config)
         }).as_ref()
     }

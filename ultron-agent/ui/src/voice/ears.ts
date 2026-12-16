@@ -60,7 +60,8 @@ async function read(frames: Float32Array[]): Promise<string> {
   const reply = await fetch("/api/workspace/transcribe", { method: "POST", body: form });
   const body = await reply.json();
   if (!reply.ok) throw new Error(body.detail);
-  const text = String(body.text ?? "").trim();
+  // A sound it cannot make out sends the recogniser round in circles.
+  const text = String(body.text ?? "").replace(/(\b[\w' ]{2,40}?\b[,. ]+)\1{2,}/gi, "$1").trim();
   return /[\p{L}\p{N}]/u.test(text) ? text : "";
 }
 
@@ -73,6 +74,8 @@ export type Ears = {
 type Hearing = {
   /** Silence that ends a sentence. */
   pauseMs: number;
+  /** Someone began to speak; the words follow. */
+  onStart?(): void;
   /** The sentence so far, while it is being spoken. */
   onLive(text: string): void;
   onSentence(text: string): void;
@@ -111,18 +114,23 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
   let total = 0;
   let reading = false;
   let readTo = 0;
+  /** The newest reading of this sentence and how many frames it covers. */
+  let newest: { text: string; frames: number } | undefined;
   let waiting = 0;
   let order: Promise<void> = Promise.resolve();
 
   const end = () => {
     const said = sentence!;
     const average = total / said.length;
+    // Only silence came after the newest reading, so it is already complete.
+    const known = newest && quiet >= said.length - newest.frames + 4 ? newest.text : undefined;
+    newest = undefined;
     sentence = undefined;
     lead = [];
     loud = quiet = total = readTo = 0;
     waiting++;
     order = order
-      .then(() => read(said))
+      .then(() => known ?? read(said))
       .then(
         (text) => {
           waiting--;
@@ -143,8 +151,10 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
     const now = sentence;
     reading = true;
     readTo = now.length;
+    const frames = now.length;
     read(now.slice())
       .then((text) => {
+        if (sentence === now) newest = { text, frames };
         if (text && !closed && sentence === now) hearing.onLive(text);
       })
       .catch(() => {})
@@ -164,6 +174,7 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
       if (loud < ONSET_FRAMES) return;
       sentence = lead;
       lead = [];
+      hearing.onStart?.();
       return;
     }
     sentence.push(frame);
