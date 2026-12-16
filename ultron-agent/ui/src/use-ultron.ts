@@ -7,7 +7,7 @@ import {
   type MessageTiming,
   type ThreadMessage,
 } from "@assistant-ui/react";
-import { api, type Approval, type Chat, type Item, type ModelSlot } from "./api";
+import { api, type Approval, type Chat, type Item } from "./api";
 import { QUOTED, SPOKEN, toThread } from "./messages";
 import { dictation, speech } from "./speech";
 
@@ -93,9 +93,8 @@ export function useUltron() {
   const [loading, setLoading] = useState(true);
   const [opening, setOpening] = useState(false);
   const [online, setOnline] = useState(true);
-  // The model of chats that have not chosen their own.
-  const [active, setActive] = useState<ModelSlot | null>(null);
-  useEffect(() => void api("/models/active").then((a) => setActive(a.active_llm)).catch(() => {}), []);
+  // Opens the connection to the model that answers next.
+  useEffect(() => void api("/models/active").catch(() => {}), []);
   const [approvals, setApprovals] = useState<Approval[]>([]);
   // How long each answer given since the window opened took.
   const [timings, setTimings] = useState<Record<string, MessageTiming>>({});
@@ -373,18 +372,5 @@ export function useUltron() {
   /** Open a chat by its id, also one another window has just made. */
   const openChat = useCallback((id: string) => void refresh().then(() => open(id)), [refresh, open]);
 
-  /** Use a model in this chat, and in chats started from now on. */
-  const chooseModel = useCallback(
-    async (slot: ModelSlot) => {
-      await api("/models/active", "PUT", slot);
-      setActive(slot);
-      if (chatId) {
-        await api(`/chats/${chatId}/model`, "PUT", slot);
-        setChats((old) => old.map((c) => (c.id === chatId ? { ...c, model: slot } : c)));
-      }
-    },
-    [chatId],
-  );
-
-  return { runtime, model: current?.model ?? active, chooseModel, online, approvals, answerApproval, chatId, openChat };
+  return { runtime, online, approvals, answerApproval, chatId, openChat };
 }

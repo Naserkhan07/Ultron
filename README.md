@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">Ultron</h1>
 <p align="center">A personal AI assistant that runs as its own app on your Windows PC.<br>
-Talk to it or type, pick any model, and let it work with your files, apps and browser.</p>
+Talk to it or type, and let it work with your files, apps and browser.</p>
 
 <p align="center">
   <img src="assets/readme/voice-mode.gif" width="640" alt="Voice Mode: a spoken question, then the orb glows while Ultron speaks the answer">
@@ -21,7 +21,7 @@ Talk to it or type, pick any model, and let it work with your files, apps and br
 | **Voice Mode** | Hands-free. It listens until you have finished, answers aloud, and listens again. Say "stop" or talk over it to interrupt. |
 | **Floating orb** | `Ctrl+Shift+Space` from anywhere: the orb floats over your other apps, so you can talk to Ultron while it works in them. |
 | **Dictation** | Click the microphone and your words appear in the message box while you speak. |
-| **Any model** | Kilo Code, OpenRouter, OpenCode, Ollama and more. One free model works without an account or key. |
+| **Free models in line** | Ultron picks the model. When one is used up, the next goes on from the same point. It never uses one that costs money. |
 | **Opens anything** | "Open Teams", "open my Gmail", "play Believer on YouTube", "chrome kholo". Simple requests like these run in about a second without a model, so they use none of your limit. |
 | **Desktop control** | Looks at an app's buttons and fields, uses them, and checks the result. It takes no screenshots. |
 | **Drawing** | "Draw a clock showing ten past ten": the model plans the picture once and a pen draws it on Ultron's board. Save it as SVG or PNG. |
@@ -37,7 +37,7 @@ Talk to it or type, pick any model, and let it work with your files, apps and br
 
 ![Dictation: words appear in the message box under the glowing orb](assets/readme/dictation.gif)
 
-| Chat with any model | It asks before it acts |
+| Chat | It asks before it acts |
 |---|---|
 | ![A table comparing Python, Rust and Go](assets/readme/chat.png) | ![Ultron waiting for Allow or Deny before running a command](assets/readme/approval.png) |
 | **Start screen** | **Light theme** |
@@ -75,17 +75,17 @@ with "could not compile" and no error in the code, close other programs and run
 
 ## First start
 
-1. Click the model name under the message box and choose **Kilo Auto (Free Router)**. It is free
-   and needs no account or API key.
+1. Open **Settings** (the gear at the top right) and add a free key or two, such as Google Gemini or
+   OpenRouter. Ultron also works without one, but the free models without an account run out sooner.
 2. Type a message, or open **Voice Mode** and allow the microphone.
 
-The [user guide](GUIDE.md) covers voice, shortcuts, other providers, better speech recognition and
+The [user guide](GUIDE.md) covers voice, shortcuts, free models, better speech recognition and
 fixing common problems.
 
 ## Privacy and safety
 
 - Speech is recognised and spoken on your PC. What you say or type is sent as text to the model
-  provider you chose, or stays on your PC with Ollama.
+  providers whose free models answer. Free providers may keep or learn from it.
 - In Voice Mode your words are sent when you pause, so turn the microphone off when you are
   talking to someone else.
 - Chats, memory and settings are kept in `%USERPROFILE%\.ultron`, and API keys are encrypted.
@@ -101,7 +101,8 @@ fixing common problems.
 
 - Windows only, and speech recognition understands only English.
 - Other people or a TV near the microphone can be picked up too.
-- Small free models sometimes misuse tools or give no answer. If that happens, try another one.
+- Small free models sometimes misuse tools or get things wrong. Check what matters.
+- If all free models are used up, Ultron says when to ask again. More free accounts help.
 - Providers limit free use, for example by requests per day.
 - Scheduled tasks, skills and MCP connections work in the engine but have no screen yet.
 - There is no wake word yet.

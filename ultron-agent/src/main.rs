@@ -29,6 +29,7 @@ mod pilot;
 mod providers;
 mod store;
 mod thinking;
+mod lineup;
 mod toolbox;
 mod tools;
 mod web;
@@ -93,17 +94,9 @@ pub struct App {
     pub board: draw::Board,
     pub toolbox: toolbox::Toolbox,
     pub thinking: thinking::Thinking,
+    pub lineup: lineup::Lineup,
     pub media: media::Media,
     pub speech: Arc<speech::Speech>,
-}
-
-impl App {
-    /// Claude and Gemini models all take pictures. Others must say they do.
-    pub fn sees_pictures(&self, slot: &providers::ModelSlot) -> bool {
-        let native = self.providers.endpoint_for(slot).is_ok_and(|e| e.protocol != wire::Protocol::OpenAi);
-        native || self.providers.model_info(&slot.provider_id, &slot.model)
-            .is_some_and(|m| m["supports_image"] == true || m["supports_multimodal"] == true)
-    }
 }
 
 impl App {
@@ -185,7 +178,7 @@ async fn main() -> anyhow::Result<()> {
     // Off limits even with approval. The workspace may sit inside the data
     // folder, so the data folder's files are listed one by one.
     let mut off_limits = vec![secret.clone()];
-    off_limits.extend(["chats.json", "chats.tmp", "active_model.json", "providers", ".master_key", ".master_key.tmp", "skills.json", "mcp.json", "mcp.tmp", "cron.json", "cron.tmp", "tools.json", "thinking.json", "browser"].map(|f| data_dir.join(f)));
+    off_limits.extend(["chats.json", "chats.tmp", "active_model.json", "providers", ".master_key", ".master_key.tmp", "skills.json", "mcp.json", "mcp.tmp", "cron.json", "cron.tmp", "tools.json", "thinking.json", "models.json", "browser"].map(|f| data_dir.join(f)));
 
     let agent_dir = qwenpaw.join("workspaces").join("default");
     let app = Arc::new(App {
@@ -194,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
         board: Default::default(),
         toolbox: toolbox::Toolbox::open(data_dir.join("tools.json")),
         thinking: thinking::Thinking::open(data_dir.join("thinking.json")),
+        lineup: lineup::Lineup::open(data_dir.join("models.json")),
         providers: providers::Providers::new(secret, &data_dir),
         store: Mutex::new(store::Store::open(data_dir.join("chats.json")).context("cannot read saved chats")?),
         runs: Default::default(),
@@ -221,6 +215,7 @@ async fn main() -> anyhow::Result<()> {
     // Only once the port is ours, so a second copy cannot run tasks twice.
     cron::start(app.clone());
     app.speech.warm();
+    tokio::spawn(lineup::keep_fresh(app.clone()));
     let warming = app.clone();
     tokio::spawn(async move { warming.pilot.opener.refresh().await });
     axum::serve(listener, api::router(app, &args.console_dir))

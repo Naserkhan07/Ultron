@@ -74,7 +74,6 @@ fn storage(error: impl std::fmt::Display) -> Rejected {
 pub struct Providers {
     secret_dir: PathBuf,
     data_dir: PathBuf,
-    selection: PathBuf,
     /// Parsed provider files. They reach megabytes, so each is parsed again
     /// only after it changes on disk.
     cache: Mutex<HashMap<PathBuf, Cached>>,
@@ -87,7 +86,8 @@ type Cached = (SystemTime, u64, Arc<Value>);
 type Listing = Arc<Vec<Arc<Value>>>;
 
 static BUILTINS: LazyLock<Vec<Arc<Value>>> = LazyLock::new(|| {
-    let list: Vec<Value> = serde_json::from_str(BUILTIN).expect("valid built-in providers");
+    let mut list: Vec<Value> = serde_json::from_str(BUILTIN).expect("valid built-in providers");
+    list.extend(crate::lineup::WITH_KEY.iter().cloned());
     list.into_iter().map(Arc::new).collect()
 });
 
@@ -166,7 +166,6 @@ impl Providers {
         Self {
             secret_dir,
             data_dir: data_dir.to_path_buf(),
-            selection: data_dir.join("active_model.json"),
             cache: Mutex::default(),
             merged: Mutex::default(),
             writing: Mutex::default(),
@@ -288,6 +287,18 @@ impl Providers {
         self.save(&provider)
     }
 
+    /// Stores a key encrypted; an empty one removes it.
+    pub fn set_key(&self, provider_id: &str, key: &str, address: Option<String>) -> Result<(), Rejected> {
+        let stored = if key.is_empty() { String::new() } else { self.encrypt(key)? };
+        self.update(provider_id, |p| {
+            p["api_key"] = json!(stored);
+            if let Some(address) = address {
+                p["base_url"] = json!(address);
+            }
+            Ok(())
+        })
+    }
+
     /// Add a custom provider and return its id. A taken id gets "-new".
     pub fn create(&self, mut provider: Value) -> Result<String, Rejected> {
         let _lock = self.writing.lock().unwrap();
@@ -314,9 +325,6 @@ impl Providers {
         let custom = self.find(provider_id).is_some_and(|p| p["is_custom"] == true);
         if !custom {
             return Err(rejected(StatusCode::BAD_REQUEST, format!("Custom Provider '{provider_id}' not found")));
-        }
-        if self.active().is_some_and(|slot| slot.provider_id == provider_id) {
-            return Err(rejected(StatusCode::BAD_REQUEST, "Choose another default model first"));
         }
         // QwenPaw's copy stays on disk, so record that it is gone from here.
         if self.inherited().iter().any(|p| p["id"] == provider_id) {
@@ -359,28 +367,6 @@ impl Providers {
             let master = fs::read_to_string(self.secret_dir.join(".master_key")).ok()?;
             decrypt(stored, &master)
         })
-    }
-
-    /// The model picked in this app, else the one picked in QwenPaw.
-    pub fn active(&self) -> Option<ModelSlot> {
-        let inherited = self.secret_dir.join("providers").join("active_model.json");
-        [self.selection.clone(), inherited]
-            .iter()
-            .find_map(|p| serde_json::from_value(read_json(p)?).ok())
-    }
-
-    pub fn check(&self, slot: &ModelSlot) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.model_info(&slot.provider_id, &slot.model).is_some(),
-            "unknown provider or model"
-        );
-        Ok(())
-    }
-
-    pub fn set_active(&self, slot: &ModelSlot) -> anyhow::Result<()> {
-        self.check(slot)?;
-        fs::write(&self.selection, serde_json::to_vec_pretty(slot)?)?;
-        Ok(())
     }
 
     /// Print each provider's status. Key values are never printed.

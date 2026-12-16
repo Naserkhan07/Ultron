@@ -2,23 +2,19 @@
 //! limit, so models answer directly. Someone who wants it can switch the
 //! feature on in the settings, which puts an on/off button in the message box.
 //!
-//! Models that cannot stop thinking are told to keep it short.
+//! While it is off nothing thinks: a model that cannot stop, or is caught at
+//! it, is passed over (see lineup.rs).
 
-use std::{collections::BTreeSet, fs, path::PathBuf, sync::Mutex};
+use std::{collections::BTreeSet, fs, path::PathBuf, sync::Mutex, time::Duration};
 
 use reqwest::{Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{App, providers::ModelSlot, wire::Protocol};
+use crate::{App, lineup::{self, Failure}, providers::ModelSlot, wire::Protocol};
 
-/// Added to the instructions of models that always think.
-const LITTLE: &str = "Think only a little before you answer: at most two short sentences, and only about \
-    what decides the answer or the next step. Do not restate the request, list your rules, draft the \
-    answer or check it again. Then answer.";
-
-/// Models that OpenRouter lists as unable to stop thinking.
-const ALWAYS: [&str; 6] = ["flint-v1.1", "flint-latest", "muse-ember-1.1", "lfm-3-1.7b", "glm-5.3", "glm-latest"];
+/// Models known to be unable to stop thinking.
+const ALWAYS: [&str; 8] = ["flint-v1.1", "flint-latest", "muse-ember-1.1", "lfm-3-1.7b", "glm-5.3", "glm-latest", "gpt-oss-120b", "gpt-oss-20b"];
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -72,33 +68,31 @@ impl Thinking {
         json!({"feature": saved.feature, "on": saved.on, "always": always})
     }
 
-    fn always(&self, model: &str) -> bool {
+    /// Whether a model thinks no matter what it is told.
+    pub fn always(&self, model: &str) -> bool {
         let name = plain(model);
-        ALWAYS.contains(&name.as_str()) || self.saved.lock().unwrap().always.contains(&name)
+        name.contains("reasoning") || ALWAYS.contains(&name.as_str()) || self.saved.lock().unwrap().always.contains(&name)
     }
 
-    fn on(&self) -> bool {
+    pub fn on(&self) -> bool {
         let saved = self.saved.lock().unwrap();
         saved.feature && saved.on
     }
 
-    /// What to add to a request, in the order to try. Nothing for providers
-    /// whose way of saying it is not known.
-    fn wishes(&self, base: &str, model: &str, think: bool) -> Vec<Value> {
-        let host = reqwest::Url::parse(base).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-        let at = |site: &str| host == site || host.ends_with(&format!(".{site}"));
-        let (off, low, normal) = if at("openrouter.ai") || at("kilo.ai") {
-            (json!({"reasoning": {"enabled": false}}), json!({"reasoning": {"effort": "low"}}), json!({"reasoning": {"effort": "medium"}}))
-        } else if at("opencode.ai") || base.contains(":11434") {
-            (json!({"reasoning_effort": "none"}), json!({"reasoning_effort": "low"}), json!({"reasoning_effort": "medium"}))
-        } else {
-            return Vec::new();
-        };
-        match (think, self.always(model)) {
-            (true, _) => vec![normal],
-            (false, true) => vec![low],
-            (false, false) => vec![off, low],
-        }
+}
+
+/// How to tell a provider to think or not to.
+fn wish(base: &str, think: bool) -> Value {
+    let host = reqwest::Url::parse(base).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+    let at = |site: &str| host == site || host.ends_with(&format!(".{site}"));
+    if at("openrouter.ai") || at("kilo.ai") {
+        if think { json!({"reasoning": {"effort": "medium"}}) } else { json!({"reasoning": {"enabled": false}}) }
+    } else if at("z.ai") || at("bigmodel.cn") {
+        json!({"thinking": {"type": if think { "enabled" } else { "disabled" }}})
+    } else if at("nvidia.com") {
+        json!({"chat_template_kwargs": {"enable_thinking": think}})
+    } else {
+        json!({"reasoning_effort": if think { "medium" } else { "none" }})
     }
 }
 
@@ -109,22 +103,32 @@ fn about_thinking(status: StatusCode, body: &str) -> bool {
         && ["reason", "think", "effort"].iter().any(|word| body.contains(word))
 }
 
-fn keep_short(body: &mut Value) {
-    if let Some(Value::String(system)) = body["messages"].get_mut(0).filter(|m| m["role"] == "system").map(|m| &mut m["content"]) {
-        system.push_str("\n\n");
-        system.push_str(LITTLE);
+/// How long the provider asks to wait: in seconds, or until a moment given in
+/// seconds or milliseconds since 1970.
+fn waiting(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let number = |name: &str| headers.get(name)?.to_str().ok()?.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n > 0.0);
+    if let Some(seconds) = number("retry-after") {
+        return Some(Duration::from_secs(seconds.min(1e7) as u64));
     }
+    let reset = number("x-ratelimit-reset")?;
+    let now = chrono::Utc::now().timestamp() as f64;
+    let left = match reset {
+        r if r > 1e12 => r / 1000.0 - now,
+        r if r > 1e9 => r - now,
+        r => r,
+    };
+    (left > 0.0).then(|| Duration::from_secs(left as u64))
 }
 
 /// Send a chat request. The model thinks first only if the user switched that
-/// on, or it cannot help it. The error is the provider's own words.
-pub async fn send(app: &App, slot: &ModelSlot, mut body: Value) -> Result<Response, String> {
-    let endpoint = app.providers.endpoint_for(slot).map_err(|e| e.to_string())?;
+/// on. One that insists on thinking fails with `lineup::THINKS`.
+pub async fn send(app: &App, slot: &ModelSlot, body: Value) -> Result<Response, Failure> {
+    let endpoint = app.providers.endpoint_for(slot).map_err(|e| Failure::new(e.to_string()))?;
     let think = app.thinking.on();
-    let mut tries = if endpoint.protocol == Protocol::OpenAi { app.thinking.wishes(&endpoint.base, &slot.model, think) } else { Vec::new() };
-    tries.push(json!({}));
-    if !think && app.thinking.always(&slot.model) {
-        keep_short(&mut body);
+    // Some models do not know the setting; those are asked without it.
+    let mut tries = vec![json!({})];
+    if endpoint.protocol == Protocol::OpenAi {
+        tries.insert(0, wish(&endpoint.base, think));
     }
     let last = tries.len() - 1;
     for (at, wish) in tries.into_iter().enumerate() {
@@ -132,18 +136,19 @@ pub async fn send(app: &App, slot: &ModelSlot, mut body: Value) -> Result<Respon
         for (key, value) in wish.as_object().into_iter().flatten() {
             body[key] = value.clone();
         }
-        let response = endpoint.chat(&app.http, body).send().await.map_err(|e| format!("{:#}", anyhow::Error::from(e)))?;
+        let response = endpoint.chat(&app.http, body).send().await?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
         }
+        let wait = waiting(response.headers());
         let said = response.text().await.unwrap_or_default();
         if at == last || !about_thinking(status, &said) {
-            let said: String = said.chars().take(500).collect();
-            return Err(format!("the model provider returned {status}: {said}"));
+            return Err(Failure { status: Some(status), said: said.chars().take(800).collect(), wait });
         }
-        if wish["reasoning"]["enabled"] == false || wish["reasoning_effort"] == "none" {
+        if !think && ["mandatory", "cannot be disabled", "can't be disabled"].iter().any(|w| said.to_lowercase().contains(w)) {
             let _ = app.thinking.change(|s| _ = s.always.insert(plain(&slot.model)));
+            return Err(Failure::new(lineup::THINKS));
         }
     }
     unreachable!("the last try returns")
@@ -154,13 +159,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn asks_for_as_little_thinking_as_the_model_allows() {
+    fn is_off_until_asked_for() {
         let path = std::env::temp_dir().join(format!("ultron-thinking-{}.json", uuid::Uuid::new_v4()));
         let thinking = Thinking::open(path.clone());
-        let kilo = "https://api.kilo.ai/api/gateway";
-        assert_eq!(thinking.wishes(kilo, "nvidia/nemotron:free", true), [json!({"reasoning": {"effort": "medium"}})]);
-        assert_eq!(thinking.wishes(kilo, "nvidia/nemotron:free", false)[0]["reasoning"]["enabled"], false);
-        assert!(!thinking.on(), "off until asked for");
+        assert!(!thinking.on());
         thinking.set(None, Some(true)).unwrap();
         assert!(!thinking.on(), "the button does not exist without the feature");
         thinking.set(Some(true), None).unwrap();
@@ -170,20 +172,21 @@ mod tests {
         thinking.set(Some(false), None).unwrap();
         thinking.set(Some(true), None).unwrap();
         assert!(!thinking.on(), "it comes back switched off");
-        assert_eq!(thinking.wishes(kilo, "recursive/flint-v1.1:free", false), [json!({"reasoning": {"effort": "low"}})]);
-        assert_eq!(thinking.wishes("https://opencode.ai/zen/v1", "big-pickle", false)[0]["reasoning_effort"], "none");
-        assert!(thinking.wishes("https://example.com/v1", "m", false).is_empty());
-        assert!(thinking.wishes("https://notkilo.ai/v1", "m", false).is_empty());
 
         thinking.change(|s| _ = s.always.insert(plain("maker/Stubborn-free"))).unwrap();
         let again = Thinking::open(path.clone());
-        assert!(!again.always("nvidia/nemotron:free") && again.always("other/stubborn:free"));
-
-        let mut body = json!({"messages": [{"role": "system", "content": "rules"}, {"role": "user", "content": "hi"}]});
-        keep_short(&mut body);
-        assert!(body["messages"][0]["content"].as_str().unwrap().contains("only a little"));
-        assert_eq!(body["messages"][1]["content"], "hi");
+        assert!(again.always("other/stubborn:free") && again.always("recursive/flint-v1.1:free") && again.always("x/omni-reasoning:free"));
+        assert!(!again.always("nvidia/nemotron-3.5-lightning:free") && !again.always("z-ai/glm-5.3-flash"));
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn tells_each_provider_in_its_own_way() {
+        assert_eq!(wish("https://api.kilo.ai/api/gateway", false)["reasoning"]["enabled"], false);
+        assert_eq!(wish("https://openrouter.ai/api/v1", true)["reasoning"]["effort"], "medium");
+        assert_eq!(wish("https://api.z.ai/api/paas/v4", false)["thinking"]["type"], "disabled");
+        assert_eq!(wish("https://integrate.api.nvidia.com/v1", false)["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(wish("https://notkilo.ai/v1", false), json!({"reasoning_effort": "none"}));
     }
 
     #[test]

@@ -9,7 +9,7 @@
 use futures_util::future::join_all;
 use serde_json::{Value, json};
 
-use crate::{App, providers::ModelSlot};
+use crate::{App, lineup, providers::ModelSlot};
 
 pub const CONSULT: &str = "consult_agent";
 pub const ROUND_TABLE: &str = "round_table";
@@ -119,18 +119,10 @@ fn clip(text: &str) -> &str {
     crate::context::clip(text, MAX_TEXT)
 }
 
-/// One model call without tools.
-async fn ask(app: &App, slot: &ModelSlot, system: &str, task: &str) -> Result<String, String> {
-    let endpoint = app.providers.endpoint_for(slot).map_err(|e| e.to_string())?;
-    let request = json!({
-        "model": slot.model,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": clip(task)}],
-    });
-    let response = crate::thinking::send(app, slot, request).await.map_err(|e| format!("{}: {e}", slot.model))?;
-    let reply: Value = response.json().await.map_err(|e| e.to_string())?;
-    let text = endpoint.protocol.reply_text(&reply);
-    let text = text.trim();
-    if text.is_empty() { Err(format!("{} gave an empty answer", slot.model)) } else { Ok(clip(text).to_string()) }
+/// One question without tools, with who answered it.
+async fn ask(app: &App, first: Option<ModelSlot>, system: &str, task: &str) -> Result<(ModelSlot, String), String> {
+    let messages = json!([{"role": "system", "content": system}, {"role": "user", "content": clip(task)}]);
+    lineup::ask(app, first, messages).await.map(|(slot, text)| (slot, clip(&text).to_string()))
 }
 
 fn system_for(role: Option<&Role>) -> String {
@@ -143,54 +135,26 @@ fn system_for(role: Option<&Role>) -> String {
     }
 }
 
-/// Free chat models from providers other than the active one, one per provider.
-fn free_models(app: &App, active: &ModelSlot) -> Vec<ModelSlot> {
-    let skip = ["lyria", "embed", "image", "tts", "whisper", "audio", "vision-only", "moderation"];
-    let mut picked: Vec<ModelSlot> = Vec::new();
-    for provider in app.providers.list() {
-        let pid = provider["id"].as_str().unwrap_or_default().to_string();
-        if picked.len() >= EXTRA_MODELS || pid == active.provider_id || provider["enabled"] == false {
-            continue;
-        }
-        if provider["is_local"] == true || app.providers.endpoint(&pid).is_err() {
-            continue; // local models are slow here; others are not set up
-        }
-        let models = ["models", "extra_models"].iter()
-            .flat_map(|k| provider[*k].as_array().cloned().unwrap_or_default());
-        let found = models.into_iter().find(|m| {
-            let id = m["id"].as_str().unwrap_or_default().to_lowercase();
-            let free = m["is_free"] == true || id.ends_with(":free") || id.ends_with("-free") || id.ends_with("/free");
-            free && m["supports_tool_calling"] != false && !skip.iter().any(|s| id.contains(s))
-        });
-        if let Some(model) = found.and_then(|m| m["id"].as_str().map(String::from)) {
-            picked.push(ModelSlot { provider_id: pid, model });
-        }
-    }
-    picked
-}
-
 /// Run one of the agent tools. Neither changes anything on the computer, so
 /// neither needs approval; both send the task to model providers, like a chat.
-pub async fn run(app: &App, active: &ModelSlot, name: &str, args: &Value) -> Result<String, String> {
+pub async fn run(app: &App, name: &str, args: &Value) -> Result<String, String> {
     match name {
         CONSULT => {
             let id = args["role"].as_str().ok_or("missing argument 'role'")?;
             let role = role(id).ok_or_else(|| format!("unknown agent '{id}'"))?;
             let task = args["task"].as_str().ok_or("missing argument 'task'")?;
-            let answer = ask(app, active, &system_for(Some(role)), task).await?;
+            let (_, answer) = ask(app, None, &system_for(Some(role)), task).await?;
             Ok(format!("{} agent:\n{answer}", role.title))
         }
         ROUND_TABLE => {
             let question = args["question"].as_str().ok_or("missing argument 'question'")?;
             let role = args["role"].as_str().and_then(role);
             let system = system_for(role);
-            let mut seats = vec![active.clone()];
-            seats.extend(free_models(app, active));
-            let answers = join_all(seats.iter().map(|slot| ask(app, slot, &system, question))).await;
-            let mut out = Vec::new();
-            for (slot, answer) in seats.iter().zip(answers) {
-                let text = answer.unwrap_or_else(|e| format!("(no answer: {e})"));
-                out.push(format!("## {} / {}\n{text}", slot.provider_id, slot.model));
+            let seats = app.lineup.several(EXTRA_MODELS + 1, &app.thinking);
+            let answers = join_all(seats.into_iter().map(|slot| ask(app, Some(slot), &system, question))).await;
+            let out: Vec<String> = answers.iter().flatten().map(|(slot, text)| format!("## {}\n{text}", slot.model)).collect();
+            if out.is_empty() {
+                return Err(app.lineup.excuse(None));
             }
             Ok(out.join("\n\n"))
         }

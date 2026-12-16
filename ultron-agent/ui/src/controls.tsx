@@ -1,50 +1,23 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { BrainIcon, SettingsIcon, WrenchIcon } from "lucide-react";
-import { useAuiState } from "@assistant-ui/react";
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { BrainIcon, CheckIcon, SettingsIcon, WrenchIcon } from "lucide-react";
 import { toast } from "sonner";
-import {
-  ModelSelectorContent,
-  ModelSelectorEmpty,
-  ModelSelectorGroup,
-  ModelSelectorItem,
-  ModelSelectorList,
-  ModelSelectorRoot,
-  ModelSelectorSearch,
-  ModelSelectorTrigger,
-  type ModelOption,
-} from "@/components/assistant-ui/elements/model-selector.aui";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
-import { api, type ModelSlot } from "./api";
+import { api } from "./api";
 
-export const ModelContext = createContext<{
-  model: ModelSlot | null;
-  chooseModel: (slot: ModelSlot) => Promise<void>;
-}>({ model: null, chooseModel: async () => {} });
-
-const PAGE = 100;
-
-type Thinking = { feature: boolean; on: boolean; always: string[] };
-const NO_THINKING: Thinking = { feature: false, on: false, always: [] };
+type Thinking = { feature: boolean; on: boolean };
+const NO_THINKING: Thinking = { feature: false, on: false };
 
 const ThinkingContext = createContext<{
   thinking: Thinking;
   change: (what: { feature?: boolean; on?: boolean }) => void;
 }>({ thinking: NO_THINKING, change: () => {} });
 
-/** Whether a model cannot answer without thinking. Same naming as src/thinking.rs. */
-const alwaysThinks = (thinking: Thinking, model: string) =>
-  thinking.always.includes(model.split("/").pop()!.toLowerCase().replace(/(:free|-free)$/, ""));
-
 export function ThinkingProvider({ children }: { children: ReactNode }) {
   const [thinking, setThinking] = useState(NO_THINKING);
-  const isRunning = useAuiState((s) => s.thread.isRunning);
-  // An answer can show that a model refuses to stop thinking.
-  useEffect(() => {
-    if (!isRunning) void api<Thinking>("/thinking").then(setThinking, () => {});
-  }, [isRunning]);
+  useEffect(() => void api<Thinking>("/thinking").then(setThinking, () => {}), []);
   const change = (what: { feature?: boolean; on?: boolean }) =>
     void api<Thinking>("/thinking", "PUT", what).then(setThinking, (e) => toast.error(String(e.message ?? e)));
   return <ThinkingContext.Provider value={{ thinking, change }}>{children}</ThinkingContext.Provider>;
@@ -53,9 +26,7 @@ export function ThinkingProvider({ children }: { children: ReactNode }) {
 /** In the message box, only if the feature is switched on in the settings. */
 export function ThinkingToggle() {
   const { thinking, change } = useContext(ThinkingContext);
-  const { model } = useContext(ModelContext);
   if (!thinking.feature) return null;
-  const forced = !thinking.on && model !== null && alwaysThinks(thinking, model.model);
   return (
     <Button
       variant="ghost"
@@ -63,11 +34,9 @@ export function ThinkingToggle() {
       aria-pressed={thinking.on}
       onClick={() => change({ on: !thinking.on })}
       title={
-        forced
-          ? "This model cannot stop thinking completely, so it is told to keep it short."
-          : thinking.on
-            ? "The model thinks before it answers. Slower, and uses more of your limit."
-            : "The model answers directly."
+        thinking.on
+          ? "The model thinks before it answers. Slower, and uses more of your limit."
+          : "The model answers directly."
       }
       className={cn(
         "rounded-control h-7 gap-1.5 text-[13px] font-normal",
@@ -77,6 +46,107 @@ export function ThinkingToggle() {
       <BrainIcon className="size-3.5" />
       {thinking.on ? "Thinking on" : "Thinking off"}
     </Button>
+  );
+}
+
+type Account = { id: string; name: string; note: string; key_page: string; needs_account: boolean; added: boolean };
+
+/** Free providers that want a key of your own. Keys are stored encrypted here. */
+function FreeAccounts() {
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [editing, setEditing] = useState<string>();
+  const [key, setKey] = useState("");
+  const [account, setAccount] = useState("");
+  useEffect(() => void api<Account[]>("/free-accounts").then(setAccounts, () => {}), []);
+
+  const save = async (id: string, api_key: string) => {
+    try {
+      setAccounts(await api<Account[]>(`/free-accounts/${id}`, "PUT", { api_key, account_id: account }));
+      setEditing(undefined);
+      setKey("");
+      setAccount("");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    }
+  };
+  const link = "text-muted-foreground hover:text-foreground cursor-pointer text-xs underline underline-offset-2 transition-colors";
+
+  return (
+    <section className="border-t pt-3">
+      <h3>More free models</h3>
+      <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
+        Ultron switches between free models by itself. Every free account you add here makes it less likely to run out.
+      </p>
+      <ul className="mt-2">
+        {accounts.map((a) => (
+          <li key={a.id} className="border-foreground/10 border-t py-2 first:border-t-0">
+            <div className="flex items-center justify-between gap-3">
+              <span>{a.name}</span>
+              {a.added ? (
+                <span className="flex items-center gap-3">
+                  <span className="flex items-center gap-1 text-xs">
+                    <CheckIcon className="size-3" /> Added
+                  </span>
+                  <button type="button" className={link} onClick={() => void save(a.id, "")} aria-label={`Remove the ${a.name} key`}>
+                    Remove
+                  </button>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className={link}
+                  aria-expanded={editing === a.id}
+                  onClick={() => {
+                    setKey("");
+                    setEditing(editing === a.id ? undefined : a.id);
+                  }}
+                >
+                  Add key
+                </button>
+              )}
+            </div>
+            <p className="text-muted-foreground text-xs">{a.note}</p>
+            {editing === a.id ? (
+              <form
+                className="mt-2 flex flex-col gap-2"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  if (key.trim()) void save(a.id, key);
+                }}
+              >
+                <a href={a.key_page} target="_blank" rel="noreferrer" className={link}>
+                  1. Get your free key from {a.name}
+                </a>
+                {a.needs_account ? (
+                  <input
+                    value={account}
+                    onChange={(event) => setAccount(event.target.value)}
+                    placeholder="Account ID"
+                    aria-label={`${a.name} account ID`}
+                    className="border-foreground/15 focus-visible:border-foreground/40 rounded-control h-8 border bg-transparent px-2 text-[13px] outline-none"
+                  />
+                ) : null}
+                <div className="flex gap-2">
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    autoFocus
+                    value={key}
+                    onChange={(event) => setKey(event.target.value)}
+                    placeholder="2. Paste it here"
+                    aria-label={`${a.name} key`}
+                    className="border-foreground/15 focus-visible:border-foreground/40 rounded-control h-8 min-w-0 flex-1 border bg-transparent px-2 text-[13px] outline-none"
+                  />
+                  <Button type="submit" size="sm" disabled={!key.trim()}>
+                    Save
+                  </Button>
+                </div>
+              </form>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 
@@ -96,7 +166,7 @@ export function Settings() {
       >
         <SettingsIcon className="size-3.5" />
       </PopoverTrigger>
-      <PopoverContent align="end" className="w-80">
+      <PopoverContent align="end" className="max-h-[80vh] w-96 overflow-y-auto">
         <h2 className="text-sm font-medium">Settings</h2>
         <label className="flex cursor-pointer items-start justify-between gap-4">
           <span>
@@ -107,150 +177,9 @@ export function Settings() {
           </span>
           <Switch checked={thinking.feature} onCheckedChange={(feature) => change({ feature })} aria-label="Thinking button" />
         </label>
+        <FreeAccounts />
       </PopoverContent>
     </Popover>
-  );
-}
-
-type Group = { id: string; name: string; locked: boolean; models: (ModelOption & { slot: ModelSlot; free: boolean })[] };
-
-const key = (slot: ModelSlot) => `${slot.provider_id}::${slot.model}`;
-
-const isFree = (provider: any, model: any) =>
-  provider.id === "ollama" ||
-  provider.is_local ||
-  model.is_free === true ||
-  /(:free|-free|\/free)$/i.test(model.id);
-
-/** Every word typed must really be in the name; the list's own search is looser. */
-const matches = (m: ModelOption, query: string) => {
-  const text = [m.name, m.id, ...(m.keywords ?? [])].join(" ").toLowerCase();
-  return query.toLowerCase().split(/\s+/).every((word) => text.includes(word));
-};
-
-/** Every model of every provider that is set up, free ones first. */
-async function loadGroups(): Promise<Group[]> {
-  const providers = await api<any[]>("/models");
-  return providers
-    .filter((p) => p.enabled !== false)
-    .map((p) => {
-      const locked = Boolean(p.require_api_key && !p.api_key && !p.is_local);
-      const seen = new Set<string>([...(p.hidden_model_ids ?? []), ...(p.removed_model_ids ?? [])]);
-      const models = [...(p.models ?? []), ...(p.extra_models ?? []), ...(p.discovered_models ?? [])]
-        .filter((m) => m?.id && !seen.has(m.id) && seen.add(m.id))
-        .map((m) => {
-          const slot = { provider_id: p.id, model: m.id };
-          const free = isFree(p, m);
-          return {
-            id: key(slot),
-            name: m.name || m.id,
-            description: free ? `Free · ${m.id}` : m.id,
-            keywords: [m.id, p.name ?? p.id, ...(free ? ["free"] : [])],
-            disabled: locked,
-            slot,
-            free,
-          };
-        })
-        .sort((a, b) => Number(b.free) - Number(a.free));
-      return { id: p.id, name: p.name ?? p.id, locked, models };
-    })
-    .filter((g) => g.models.length > 0)
-    .sort((a, b) => Number(a.locked) - Number(b.locked));
-}
-
-export function ModelPicker() {
-  const { model, chooseModel } = useContext(ModelContext);
-  const [groups, setGroups] = useState<Group[]>([]);
-  const [fallback, setFallback] = useState<ModelSlot | null>(null);
-  const [only, setOnly] = useState<string>("free");
-  const [query, setQuery] = useState("");
-  // Over a thousand models: draw the first hundred, and more while scrolling.
-  const [limit, setLimit] = useState(PAGE);
-  useEffect(() => setLimit(PAGE), [only, query]);
-
-  const load = useCallback(() => {
-    void loadGroups().then(setGroups).catch(() => {});
-    void api("/models/active").then((a) => setFallback(a.active_llm)).catch(() => {});
-  }, []);
-  useEffect(load, [load]);
-
-  const slot = model ?? fallback;
-  const models = useMemo(() => {
-    const all = groups.flatMap((g) => g.models);
-    // A model the provider no longer lists is still shown by name.
-    if (slot && !all.some((m) => m.id === key(slot)))
-      all.push({ id: key(slot), name: slot.model, description: slot.model, keywords: [], disabled: false, slot, free: false });
-    return all;
-  }, [groups, slot]);
-
-  const shown = groups
-    .filter((g) => only === "all" || only === "free" || g.id === only)
-    .map((g) => ({ ...g, models: g.models.filter((m) => (only !== "free" || m.free) && matches(m, query)) }))
-    .filter((g) => g.models.length);
-  let room = limit;
-  const drawn = shown
-    .map((g) => {
-      const models = g.models.slice(0, Math.max(0, room));
-      room -= models.length;
-      return { ...g, models };
-    })
-    .filter((g) => g.models.length);
-  const total = groups.reduce((n, g) => n + g.models.length, 0);
-  const tabs = [
-    { id: "all", name: `All ${total}` },
-    { id: "free", name: `Free ${groups.reduce((n, g) => n + g.models.filter((m) => m.free).length, 0)}` },
-    ...groups.map((g) => ({ id: g.id, name: `${g.name} ${g.models.length}` })),
-  ];
-
-  return (
-    <ModelSelectorRoot
-      models={models}
-      {...(slot ? { value: key(slot) } : {})}
-      onOpenChange={() => setQuery("")}
-      onValueChange={(id) => {
-        const found = models.find((m) => m.id === id);
-        if (!found) return;
-        setFallback(found.slot);
-        void chooseModel(found.slot).catch(load);
-      }}
-    >
-      <ModelSelectorTrigger variant="ghost" size="sm" className="text-muted-foreground hover:text-foreground rounded-control h-7 max-w-56 min-w-0 text-[13px] font-normal" aria-label="Choose a model" />
-      <ModelSelectorContent searchable side="top" className="w-96">
-        <ModelSelectorSearch autoFocus placeholder={`Search ${total} models...`} value={query} onValueChange={setQuery} />
-        <div className="flex flex-wrap gap-1 border-b p-2">
-          {tabs.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              aria-pressed={only === t.id}
-              onClick={() => setOnly(t.id)}
-              className={cn(
-                "text-muted-foreground hover:bg-muted hover:text-foreground rounded-md px-2 py-1 text-xs transition-colors",
-                only === t.id && "bg-accent text-accent-foreground font-medium",
-              )}
-            >
-              {t.name}
-            </button>
-          ))}
-        </div>
-        <ModelSelectorList
-          key={`${only} ${query}`}
-          onScroll={(e) => {
-            const box = e.currentTarget;
-            if (room <= 0 && box.scrollHeight - box.scrollTop - box.clientHeight < 300) setLimit(limit + PAGE);
-          }}
-        >
-          <ModelSelectorEmpty />
-          {drawn.map((g) => (
-            <ModelSelectorGroup key={g.id} heading={g.locked ? `${g.name} (add an API key to use)` : g.name}>
-              {g.models.map((m) => (
-                <ModelSelectorItem key={m.id} model={m} />
-              ))}
-            </ModelSelectorGroup>
-          ))}
-        </ModelSelectorList>
-      </ModelSelectorContent>
-    </ModelSelectorRoot>
   );
 }
 

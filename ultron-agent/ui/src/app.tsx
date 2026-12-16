@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { AssistantRuntimeProvider } from "@assistant-ui/react";
 import { Toaster } from "sonner";
-import { ModelContext, ThinkingProvider } from "./controls";
+import { ThinkingProvider } from "./controls";
 import { canFloat, companionChat, isCompanion, toWindow } from "./desktop-window";
 import { Shell } from "./shell/shell";
 import { useUltron } from "./use-ultron";
@@ -20,7 +20,7 @@ function useWindowEvent(name: string, action: (event: Event) => void) {
 
 export function App() {
   const ultron = useUltron();
-  const { runtime, model, chooseModel, online, approvals, answerApproval, chatId, openChat } = ultron;
+  const { runtime, online, approvals, answerApproval, chatId, openChat } = ultron;
 
   useWindowEvent("ultron:toggle", () => (isCompanion ? toWindow.restore(chatId) : canFloat && toWindow.float(chatId)));
   // The companion is closed: go on here with the chat it had.
@@ -36,10 +36,8 @@ export function App() {
 
   const provide = (children: ReactNode) => (
     <AssistantRuntimeProvider runtime={runtime}>
-      <ModelContext.Provider value={{ model, chooseModel }}>
-        <ThinkingProvider>{children}</ThinkingProvider>
-        {isCompanion ? null : <Toaster />}
-      </ModelContext.Provider>
+      <ThinkingProvider>{children}</ThinkingProvider>
+      {isCompanion ? null : <Toaster />}
     </AssistantRuntimeProvider>
   );
   if (isCompanion)

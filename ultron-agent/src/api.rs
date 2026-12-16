@@ -13,7 +13,7 @@ use axum::{
 use serde_json::{Value, json};
 use tower_http::services::{ServeDir, ServeFile};
 
-use crate::{App, chat, context, mcp_api, provider_api, skill_api, providers::ModelSlot, store::Chat};
+use crate::{App, chat, context, mcp_api, provider_api, skill_api, store::Chat};
 
 pub(crate) type AppState = State<Arc<App>>;
 
@@ -82,21 +82,11 @@ async fn send_chat(State(app): AppState, Json(body): Json<Value>) -> Response {
     if text.trim().is_empty() && attachments.is_empty() {
         return fail(StatusCode::UNPROCESSABLE_ENTITY, "The message is empty");
     }
-    let pending: Option<ModelSlot> =
-        serde_json::from_value(body["request_context"]["session_model"].clone()).ok();
-    let (chat_id, slot) = {
+    let chat_id = {
         let mut store = app.store.lock().unwrap();
         let id = store.find_or_create(session_id, user_id, channel, &text);
-        let chat = store.get_mut(&id).expect("chat was just found");
-        if chat.model.is_none() {
-            chat.model = pending.filter(|m| app.providers.check(m).is_ok());
-        }
-        let slot = chat.model.clone().or_else(|| app.providers.active());
         store.save();
-        (id, slot)
-    };
-    let Some(slot) = slot else {
-        return fail(StatusCode::CONFLICT, "No model is selected. Pick one in the model menu first.");
+        id
     };
     let turn = chat::Turn {
         chat_id,
@@ -107,7 +97,7 @@ async fn send_chat(State(app): AppState, Json(body): Json<Value>) -> Response {
         isolated: false,
         unattended: false,
     };
-    match chat::start(app, turn, slot) {
+    match chat::start(app, turn) {
         Some(run) => run.subscribe(false),
         None => fail(StatusCode::CONFLICT, "This chat is still answering"),
     }
@@ -274,77 +264,40 @@ async fn deny(State(app): AppState, Json(body): Json<Value>) -> Response {
     answer_approval(app, body, false).await
 }
 
-fn active_view(app: &App) -> Value {
-    let slot = app.providers.active();
-    json!({"active_llm": slot, "default_models": {"chat": slot, "decision": null}, "effective_max_input_length": 131072})
-}
-
+/// The model that is asked next. Opens the connection to it as well.
 async fn get_active(State(app): AppState) -> Json<Value> {
-    Json(active_view(&app))
+    let slot = app.lineup.next(&[], false, &app.thinking).map(|e| e.slot);
+    if let Some(slot) = &slot {
+        app.warm(slot);
+    }
+    Json(json!({"active_llm": slot}))
 }
 
-async fn set_active(State(app): AppState, Json(slot): Json<ModelSlot>) -> Response {
-    match app.providers.set_active(&slot) {
-        Ok(()) => Json(active_view(&app)).into_response(),
-        Err(e) => fail(StatusCode::BAD_REQUEST, &e.to_string()),
+async fn free_accounts(State(app): AppState) -> Json<Value> {
+    Json(crate::lineup::accounts(&app))
+}
+
+/// Saves the user's key for one of the free providers, or forgets it.
+async fn set_free_account(State(app): AppState, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    if !crate::lineup::is_account(&id) {
+        return not_found();
     }
+    let key = body["api_key"].as_str().unwrap_or_default().trim().to_string();
+    let account = body["account_id"].as_str().unwrap_or_default().trim();
+    let address = match crate::lineup::address(&id, account) {
+        Ok(address) => address,
+        Err(_) if key.is_empty() => None,
+        Err(why) => return fail(StatusCode::UNPROCESSABLE_ENTITY, why),
+    };
+    if let Err((status, why)) = app.providers.set_key(&id, &key, address) {
+        return fail(status, &why);
+    }
+    crate::lineup::key_changed(&app, &id);
+    Json(crate::lineup::accounts(&app)).into_response()
 }
 
 async fn list_models(State(app): AppState) -> Json<Value> {
     Json(json!(app.providers.list()))
-}
-
-/// The console reads a chat's current model from this "thinking" view.
-/// Reasoning-effort controls are not ported.
-fn model_view(app: &App, chosen: Option<ModelSlot>) -> Value {
-    let source = if chosen.is_some() { "session" } else { "global" };
-    let slot = chosen.or_else(|| app.providers.active());
-    if let Some(slot) = &slot {
-        app.warm(slot);
-    }
-    let provider = slot.as_ref().map(|s| s.provider_id.as_str());
-    let model = slot.as_ref().map(|s| s.model.as_str());
-    json!({
-        "decision_model_configured": false, "model_source": source,
-        "model": model, "model_name": model, "provider_id": provider,
-        "model_key": format!("{}:{}", provider.unwrap_or_default(), model.unwrap_or_default()),
-        "effective_max_input_length": 131072,
-        "control": {"kind": "unknown", "efforts": [], "supports_off": false, "budget_min": null,
-                    "budget_max": null, "budget_default": null, "wire": "native"},
-        "value": {"level": "inherit", "budget_tokens": null},
-        "effective": {"level": "inherit", "budget_tokens": null},
-        "source": "model", "reason": null,
-    })
-}
-
-async fn thinking_default(State(app): AppState, Query(q): Query<std::collections::HashMap<String, String>>) -> Json<Value> {
-    let chosen = q.get("provider_id").zip(q.get("model"))
-        .map(|(p, m)| ModelSlot { provider_id: p.clone(), model: m.clone() });
-    Json(model_view(&app, chosen))
-}
-
-async fn chat_thinking(State(app): AppState, Path(id): Path<String>) -> Response {
-    let chosen = {
-        let mut store = app.store.lock().unwrap();
-        match store.get_mut(&id) {
-            Some(chat) => chat.model.clone(),
-            None => return not_found(),
-        }
-    };
-    Json(model_view(&app, chosen)).into_response()
-}
-
-async fn set_chat_model(State(app): AppState, Path(id): Path<String>, Json(slot): Json<Option<ModelSlot>>) -> Response {
-    if let Some(Err(e)) = slot.as_ref().map(|s| app.providers.check(s)) {
-        return fail(StatusCode::BAD_REQUEST, &e.to_string());
-    }
-    {
-        let mut store = app.store.lock().unwrap();
-        let Some(chat) = store.get_mut(&id) else { return not_found() };
-        chat.model = slot.clone();
-        store.save();
-    }
-    Json(model_view(&app, slot)).into_response()
 }
 
 async fn list_tools(State(app): AppState) -> Json<Value> {
@@ -437,14 +390,11 @@ pub fn router(app: Arc<App>, console_dir: &std::path::Path) -> Router {
         .route("/console/chat/stop", post(stop_chat))
         .route("/chats", get(list_chats).post(create_chat))
         .route("/chats/resolve", get(resolve_chat))
-        .route("/chats/thinking-default", get(thinking_default))
         .route("/chats/batch-delete", post(delete_chats))
         .route("/chats/{id}", get(get_chat).put(update_chat).delete(delete_chat))
         .route("/chats/{id}/messages", get(chat_messages))
         .route("/chats/{id}/rewind", post(rewind_chat))
         .route("/chats/{id}/status", get(chat_status))
-        .route("/chats/{id}/thinking", get(chat_thinking))
-        .route("/chats/{id}/model", put(set_chat_model))
         .route("/tools", get(list_tools))
         .route("/board", get(|State(app): AppState, Query(q): Query<std::collections::HashMap<String, String>>| async move {
             Json(app.board.view(q.get("known").and_then(|v| v.parse().ok()).unwrap_or(0)))
@@ -452,7 +402,9 @@ pub fn router(app: Arc<App>, console_dir: &std::path::Path) -> Router {
         .route("/thinking", get(thinking_view).put(set_thinking))
         .route("/tools/{name}", put(switch_tool))
         .route("/models", get(list_models))
-        .route("/models/active", put(set_active).get(get_active))
+        .route("/free-accounts", get(free_accounts))
+        .route("/free-accounts/{id}", put(set_free_account))
+        .route("/models/active", get(get_active))
         .merge(provider_api::routes())
         .merge(skill_api::routes())
         .merge(mcp_api::routes())

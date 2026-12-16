@@ -1,0 +1,451 @@
+//! The line of free models. Nobody chooses a model: the first one that works
+//! answers, and one that fails, is used up or is slow steps aside at once for
+//! the next, which goes on from the same point. Which models are free changes
+//! from week to week, so the line is read from the providers' own lists. A
+//! model that costs anything never gets in.
+
+use std::{
+    collections::HashMap,
+    fs,
+    path::PathBuf,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
+};
+
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{App, providers::ModelSlot, thinking::{self, Thinking}};
+
+/// Providers whose own lists say what is free, in the order to try the same
+/// model at each. Those in free_providers.json, which need a free key of the
+/// user's, come before them.
+const PROVIDERS: [&str; 3] = ["openrouter", "kilo", "opencode"];
+
+/// From https://github.com/mnfst/awesome-free-llm-apis (CC0). Their models are
+/// named one by one, because the same key can also reach paid ones.
+pub static WITH_KEY: LazyLock<Vec<Value>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../assets/free_providers.json")).expect("valid list of free providers")
+});
+
+/// Part of a model's name, best first. New models come after these.
+const FIRST: [&str; 17] = [
+    "nemotron-3.5-lightning", "gemini-3.5-flash", "qwen3.8", "deepseek-v4", "glm-5", "gemini", "command-a", "glm-4.7", "nemotron-3.5-super", "mimo-v2", "hy4", "kilo-auto/free", "glyph", "gemma-4-31b",
+    "nemotron-3-ultra", "gemma-4-26b", "openrouter/free",
+];
+/// Very small models, and ones that always think for long.
+const LAST: [&str; 6] = ["flint", "muse-ember", "nano-omni", "toolcall", "lfm", "solar-mini"];
+/// Not for chatting.
+const NEVER: [&str; 9] = ["lyria", "embed", "image", "tts", "whisper", "audio", "safety", "moderation", "rerank"];
+
+/// Every model in the line can hold a conversation this long.
+pub const WINDOW: usize = 100_000;
+const REFRESH: Duration = Duration::from_secs(6 * 3600);
+const ANSWER: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub slot: ModelSlot,
+    /// Takes pictures.
+    pub sees: bool,
+}
+
+/// Why a model gave no answer.
+#[derive(Debug)]
+pub struct Failure {
+    pub status: Option<StatusCode>,
+    pub said: String,
+    /// How long the provider asks to wait.
+    pub wait: Option<Duration>,
+}
+
+impl Failure {
+    pub fn new(said: impl Into<String>) -> Self {
+        Self { status: None, said: said.into(), wait: None }
+    }
+}
+
+impl From<reqwest::Error> for Failure {
+    fn from(error: reqwest::Error) -> Self {
+        Self::new(if error.is_connect() { OFFLINE.to_string() } else { format!("{:#}", anyhow::Error::from(error)) })
+    }
+}
+
+pub const OFFLINE: &str = "no connection";
+pub const SLOW: &str = "too slow";
+pub const THINKS: &str = "thinks although thinking is off";
+
+pub struct Lineup {
+    path: PathBuf,
+    line: Mutex<Vec<Entry>>,
+    /// Until when to leave out a model, or with `*` a whole provider.
+    resting: Mutex<HashMap<String, Instant>>,
+    /// Caught thinking while thinking is off, and passed over until then.
+    thinkers: Mutex<HashMap<String, Instant>>,
+}
+
+fn key(provider: &str, model: &str) -> String {
+    format!("{provider} {model}")
+}
+
+fn is_zero(price: &Value) -> bool {
+    price.as_f64().or_else(|| price.as_str()?.parse().ok()) == Some(0.0)
+}
+
+/// Whether every price in there, however deep, is zero.
+fn costs_nothing(cost: &Value) -> bool {
+    match cost {
+        Value::Object(parts) => parts.values().all(costs_nothing),
+        Value::Array(parts) => parts.iter().all(costs_nothing),
+        Value::Number(n) => n.as_f64() == Some(0.0),
+        _ => true,
+    }
+}
+
+/// The free chat models in a provider's own list.
+fn free(provider: &str, list: &[Value]) -> Vec<Entry> {
+    let usable = |m: &&Value| {
+        let id = m["id"].as_str().unwrap_or_default().to_lowercase();
+        let named = m["isFree"] == true || id.ends_with(":free") || id.ends_with("-free") || id.ends_with("/free");
+        // The name alone is not enough: some are called free and have a price.
+        let price = m["pricing"].is_null() || ["prompt", "completion"].iter().all(|n| is_zero(&m["pricing"][*n]));
+        let tools = m["supported_parameters"].as_array().is_none_or(|p| p.iter().any(|p| p == "tools"));
+        let long = m["context_length"].as_u64().or_else(|| m["limit"]["context"].as_u64()).is_none_or(|n| n as usize >= WINDOW);
+        named && m["isFree"] != false && price && costs_nothing(&m["cost"])
+            && tools && long && !NEVER.iter().any(|n| id.contains(n))
+    };
+    let sees = |m: &Value| {
+        [&m["architecture"]["input_modalities"], &m["modalities"]["input"]].into_iter()
+            .any(|kinds| kinds.as_array().is_some_and(|k| k.iter().any(|k| k.as_str().is_some_and(|k| k.starts_with("image")))))
+    };
+    list.iter().filter(usable)
+        .map(|m| Entry { slot: ModelSlot { provider_id: provider.into(), model: m["id"].as_str().unwrap_or_default().into() }, sees: sees(m) })
+        .collect()
+}
+
+fn rank(entry: &Entry) -> (usize, usize) {
+    let id = entry.slot.model.to_lowercase();
+    let place = match LAST.iter().position(|n| id.contains(n)) {
+        Some(at) => FIRST.len() + 1 + at,
+        None => FIRST.iter().position(|n| id.contains(n)).unwrap_or(FIRST.len()),
+    };
+    let provider = &entry.slot.provider_id;
+    let own = WITH_KEY.iter().position(|p| p["id"] == provider.as_str());
+    (place, own.unwrap_or_else(|| WITH_KEY.len() + PROVIDERS.iter().position(|p| p == provider).unwrap_or(PROVIDERS.len())))
+}
+
+/// Whether the whole provider should rest, and for how long.
+fn rest(failure: &Failure) -> (bool, Duration) {
+    let minutes = |n: u64| Duration::from_secs(n * 60);
+    let said = failure.said.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| said.contains(w));
+    match failure.status.map(|s| s.as_u16()) {
+        Some(429) if has(&["per-day", "per day", "daily", "promotion_model_limit", "freeusagelimit", "free usage limit"]) =>
+            (true, failure.wait.unwrap_or(minutes(60)).clamp(minutes(1), minutes(24 * 60))),
+        Some(429) if has(&["per-min", "per minute"]) => (true, minutes(1)),
+        Some(429) => (false, failure.wait.unwrap_or(minutes(2)).clamp(Duration::from_secs(20), minutes(60))),
+        Some(401 | 402) => (true, minutes(60)),
+        Some(404 | 410) => (false, minutes(6 * 60)),
+        Some(403) => (false, minutes(30)),
+        _ if said == SLOW => (false, minutes(15)),
+        // The connection is at fault, not the model.
+        _ if said == OFFLINE => (false, Duration::from_secs(5)),
+        _ => (false, minutes(2)),
+    }
+}
+
+impl Lineup {
+    pub fn open(path: PathBuf) -> Self {
+        let saved: Option<Vec<Entry>> = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        // Works without an account, until the lists have been read.
+        let line = saved.filter(|l| !l.is_empty()).unwrap_or_else(|| {
+            let seed = |p: &str, m: &str| Entry { slot: ModelSlot { provider_id: p.into(), model: m.into() }, sees: false };
+            vec![seed("kilo", "kilo-auto/free"), seed("openrouter", "openrouter/free")]
+        });
+        Self { path, line: Mutex::new(line), resting: Default::default(), thinkers: Default::default() }
+    }
+
+    /// The next model to ask: the first that is not resting. If all are, the
+    /// ones that rest the shortest get a few chances. Without thinking, the
+    /// models that think anyway are never asked.
+    pub fn next(&self, tried: &[ModelSlot], pictures: bool, thinking: &Thinking) -> Option<Entry> {
+        let now = Instant::now();
+        let caught = self.thinkers.lock().unwrap();
+        let direct = !thinking.on();
+        let thinks = |s: &ModelSlot| thinking.always(&s.model) || caught.get(&key(&s.provider_id, &s.model)).is_some_and(|t| *t > now);
+        let resting = self.resting.lock().unwrap();
+        let until = |e: &Entry| {
+            [resting.get(&key(&e.slot.provider_id, &e.slot.model)), resting.get(&key(&e.slot.provider_id, "*"))]
+                .into_iter().flatten().max().copied().filter(|t| *t > now)
+        };
+        let line = self.line.lock().unwrap();
+        let left: Vec<&Entry> = line.iter().filter(|e| !tried.contains(&e.slot) && !(direct && thinks(&e.slot))).collect();
+        let ready = || left.iter().filter(|e| until(e).is_none());
+        let found = ready().find(|e| e.sees || !pictures).or_else(|| ready().next());
+        match found {
+            Some(entry) => Some((*entry).clone()),
+            None if tried.len() < 3 => left.into_iter().min_by_key(|e| until(e)).cloned(),
+            None => None,
+        }
+    }
+
+    /// Different models for a question to several.
+    pub fn several(&self, count: usize, thinking: &Thinking) -> Vec<ModelSlot> {
+        let family = |s: &ModelSlot| s.model.rsplit('/').next().unwrap_or_default().split('-').next().unwrap_or_default().to_lowercase();
+        let (mut tried, mut seats): (Vec<ModelSlot>, Vec<ModelSlot>) = Default::default();
+        let size = self.line.lock().unwrap().len();
+        while seats.len() < count && tried.len() < size {
+            let Some(entry) = self.next(&tried, false, thinking) else { break };
+            if !seats.iter().any(|s| family(s) == family(&entry.slot)) {
+                seats.push(entry.slot.clone());
+            }
+            tried.push(entry.slot);
+        }
+        seats
+    }
+
+    pub fn failed(&self, slot: &ModelSlot, failure: &Failure) {
+        if failure.said == THINKS {
+            println!("{} {} thinks; next model", slot.provider_id, slot.model);
+            let day = Duration::from_secs(24 * 3600);
+            self.thinkers.lock().unwrap().insert(key(&slot.provider_id, &slot.model), Instant::now() + day);
+            return;
+        }
+        let (all, time) = rest(failure);
+        // Never the provider's words: they can hold account details.
+        eprintln!("{} {} did not answer ({}); next model", slot.provider_id, slot.model,
+            failure.status.map_or_else(|| if [OFFLINE, SLOW].contains(&failure.said.as_str()) { failure.said.clone() } else { "error".into() }, |s| s.to_string()));
+        self.resting.lock().unwrap().insert(key(&slot.provider_id, if all { "*" } else { &slot.model }), Instant::now() + time);
+    }
+
+    /// What to tell the user once no model is left.
+    pub fn excuse(&self, last: Option<&Failure>) -> String {
+        if last.is_some_and(|f| f.said == OFFLINE) {
+            return "I can't reach the internet. Check the connection and ask again.".into();
+        }
+        let soonest = self.resting.lock().unwrap().values().filter_map(|t| t.checked_duration_since(Instant::now())).min();
+        let minutes = soonest.map_or(1, |t| t.as_secs() / 60 + 1);
+        let when = if minutes == 1 { "a minute".to_string() } else { format!("{minutes} minutes") };
+        format!("All free models are busy or used up right now. Ask again in about {when}.")
+    }
+
+    fn set(&self, provider: &str, found: Vec<Entry>) {
+        let mut line = self.line.lock().unwrap();
+        line.retain(|e| e.slot.provider_id != provider);
+        line.extend(found);
+        line.sort_by_key(rank);
+    }
+}
+
+/// Puts the models of every provider in line that the user has a key for.
+pub fn use_keys(app: &App) {
+    for provider in WITH_KEY.iter() {
+        let id = provider["id"].as_str().unwrap_or_default();
+        let ready = app.providers.endpoint(id).is_ok_and(|e| e.api_key.is_some());
+        let models = provider["free_models"].as_array().into_iter().flatten().filter(|_| ready);
+        app.lineup.set(id, models.map(|m| Entry {
+            slot: ModelSlot { provider_id: id.into(), model: m["id"].as_str().unwrap_or_default().into() },
+            sees: m["sees"] == true,
+        }).collect());
+    }
+}
+
+/// The user changed a key: what it was refused for no longer counts.
+pub fn key_changed(app: &App, provider: &str) {
+    let of = format!("{provider} ");
+    app.lineup.resting.lock().unwrap().retain(|k, _| !k.starts_with(&of));
+    use_keys(app);
+}
+
+static OPENROUTER: LazyLock<Value> = LazyLock::new(|| {
+    json!({"id": "openrouter", "name": "OpenRouter", "key_page": "https://openrouter.ai/settings/keys", "note": "No card. 50 requests a day."})
+});
+
+/// The providers the user can add with a free key.
+pub fn accounts(app: &App) -> Value {
+    std::iter::once(&*OPENROUTER).chain(WITH_KEY.iter()).map(|p| {
+        let id = p["id"].as_str().unwrap_or_default();
+        json!({"id": id, "name": p["name"], "note": p["note"], "key_page": p["key_page"],
+               "needs_account": p["needs_account"] == true,
+               "added": app.providers.endpoint(id).is_ok_and(|e| e.api_key.is_some())})
+    }).collect()
+}
+
+/// The address for an account of the user's, where it is part of one.
+pub fn address(provider: &str, account: &str) -> Result<Option<String>, &'static str> {
+    let Some(url) = WITH_KEY.iter().find(|p| p["id"] == provider).and_then(|p| p["base_url"].as_str()).filter(|u| u.contains("{account_id}")) else {
+        return Ok(None);
+    };
+    if account.len() != 32 || !account.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("The account ID has 32 letters and digits. It is on the overview page of your Cloudflare account.");
+    }
+    Ok(Some(url.replace("{account_id}", account)))
+}
+
+pub fn is_account(id: &str) -> bool {
+    id == "openrouter" || WITH_KEY.iter().any(|p| p["id"] == id)
+}
+
+/// Reads the providers' lists now and every few hours.
+pub async fn keep_fresh(app: std::sync::Arc<App>) {
+    use_keys(&app);
+    loop {
+        let mut read = 0;
+        for provider in PROVIDERS {
+            let Ok(endpoint) = app.providers.endpoint(provider) else {
+                app.lineup.set(provider, Vec::new());
+                continue;
+            };
+            let Ok(response) = endpoint.models(&app.http).timeout(Duration::from_secs(30)).send().await else { continue };
+            let Ok(body) = response.json::<Value>().await else { continue };
+            let found = body["data"].as_array().or_else(|| body.as_array()).map(|list| free(provider, list)).unwrap_or_default();
+            if !found.is_empty() {
+                read += 1;
+                app.lineup.set(provider, found);
+            }
+        }
+        let line = app.lineup.line.lock().unwrap().clone();
+        println!("{} free models in line", line.len());
+        if let Ok(bytes) = serde_json::to_vec_pretty(&line) {
+            let _ = fs::write(&app.lineup.path, bytes);
+        }
+        // Without a connection, look again soon.
+        tokio::time::sleep(if read == 0 { Duration::from_secs(60) } else { REFRESH }).await;
+    }
+}
+
+/// One answer without tools, from `first` or whichever model works.
+pub async fn ask(app: &App, first: Option<ModelSlot>, messages: Value) -> Result<(ModelSlot, String), String> {
+    let mut tried: Vec<ModelSlot> = Vec::new();
+    let mut last = None;
+    let mut first = first;
+    while let Some(slot) = first.take().or_else(|| app.lineup.next(&tried, false, &app.thinking).map(|e| e.slot)) {
+        match tokio::time::timeout(ANSWER, answer(app, &slot, &messages)).await.unwrap_or_else(|_| Err(Failure::new(SLOW))) {
+            Ok(text) => return Ok((slot, text)),
+            Err(failure) => {
+                app.lineup.failed(&slot, &failure);
+                last = Some(failure);
+            }
+        }
+        tried.push(slot);
+    }
+    Err(app.lineup.excuse(last.as_ref()))
+}
+
+async fn answer(app: &App, slot: &ModelSlot, messages: &Value) -> Result<String, Failure> {
+    let endpoint = app.providers.endpoint_for(slot).map_err(|e| Failure::new(e.to_string()))?;
+    let response = thinking::send(app, slot, json!({"model": slot.model, "messages": messages})).await?;
+    let reply: Value = response.json().await?;
+    let said = &reply["choices"][0]["message"];
+    if !app.thinking.on() && ["reasoning", "reasoning_content"].iter().any(|k| said[*k].as_str().is_some_and(|t| !t.trim().is_empty())) {
+        return Err(Failure::new(THINKS));
+    }
+    let text = endpoint.protocol.reply_text(&reply);
+    if text.trim().is_empty() { Err(Failure::new("an empty answer")) } else { Ok(text.trim().to_string()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(provider: &str, model: &str, sees: bool) -> Entry {
+        Entry { slot: ModelSlot { provider_id: provider.into(), model: model.into() }, sees }
+    }
+
+    fn lineup(entries: Vec<Entry>) -> Lineup {
+        Lineup { path: PathBuf::new(), line: Mutex::new(entries), resting: Default::default(), thinkers: Default::default() }
+    }
+
+    fn refused(status: u16, said: &str) -> Failure {
+        Failure { status: StatusCode::from_u16(status).ok(), said: said.into(), wait: None }
+    }
+
+    #[test]
+    fn lets_only_free_chat_models_in() {
+        let price = |p: &str| json!({"prompt": p, "completion": p});
+        let tools = json!(["tools"]);
+        let list = json!([
+            {"id": "a/good:free", "pricing": price("0"), "supported_parameters": tools, "context_length": 200000, "architecture": {"input_modalities": ["text", "image"]}},
+            {"id": "a/paid", "pricing": price("0.1"), "supported_parameters": tools},
+            {"id": "a/sneaky:free", "pricing": price("0.0000014"), "supported_parameters": tools},
+            {"id": "a/per-request", "pricing": price("0"), "isFree": false, "supported_parameters": tools},
+            {"id": "a/not-for-all:free", "pricing": price("0"), "isFree": false, "supported_parameters": tools},
+            {"id": "a/no-tools:free", "pricing": price("0"), "supported_parameters": []},
+            {"id": "a/short:free", "pricing": price("0"), "supported_parameters": tools, "context_length": 8000},
+            {"id": "google/lyria-4:free", "pricing": price("0"), "supported_parameters": tools},
+            {"id": "open-free", "cost": {"input": 0, "output": 0}},
+            {"id": "costly-free", "cost": {"text": {"input": {"price": 0}, "output": {"price": 1.5}}}}]);
+        let found = free("p", list.as_array().unwrap());
+        assert_eq!(found, [entry("p", "a/good:free", true), entry("p", "open-free", false)]);
+    }
+
+    fn quiet() -> Thinking {
+        Thinking::open(PathBuf::from("no such file"))
+    }
+
+    #[test]
+    fn asks_nobody_who_thinks_while_thinking_is_off() {
+        let line = lineup(vec![entry("a", "flint-v1.1:free", false), entry("a", "sly", false), entry("a", "plain", false)]);
+        let next = |tried: &[ModelSlot]| line.next(tried, false, &quiet()).map(|e| e.slot.model);
+        assert_eq!(next(&[]).as_deref(), Some("sly"));
+        line.failed(&entry("a", "sly", false).slot, &Failure::new(THINKS));
+        assert_eq!(next(&[]).as_deref(), Some("plain"));
+        assert_eq!(next(&[entry("a", "plain", false).slot]), None, "not even when nothing else is left");
+    }
+
+    #[test]
+    fn puts_only_a_real_account_id_into_the_address() {
+        assert_eq!(address("groq", ""), Ok(None));
+        assert!(address("cloudflare", "../../evil").is_err() && address("cloudflare", "").is_err());
+        let url = address("cloudflare", &"0a".repeat(16)).unwrap().unwrap();
+        assert_eq!(url, format!("https://api.cloudflare.com/client/v4/accounts/{}/ai/v1", "0a".repeat(16)));
+    }
+
+    #[test]
+    fn every_added_provider_is_safe_and_complete() {
+        for p in WITH_KEY.iter() {
+            assert!(["base_url", "key_page"].iter().all(|k| p[*k].as_str().is_some_and(|u| u.starts_with("https://"))), "{p}");
+            assert!(p["free_models"].as_array().is_some_and(|m| !m.is_empty()) && !PROVIDERS.iter().any(|id| p["id"] == *id));
+        }
+    }
+
+    #[test]
+    fn moves_on_and_comes_back_in_order() {
+        let line = lineup(vec![entry("a", "one", false), entry("a", "two", true), entry("b", "one", false)]);
+        let next = |tried: &[ModelSlot], pictures| line.next(tried, pictures, &quiet()).map(|e| format!("{}/{}", e.slot.provider_id, e.slot.model)).unwrap_or_default();
+        assert_eq!(next(&[], false), "a/one");
+        assert_eq!(next(&[], true), "a/two", "pictures go to a model that sees");
+        line.failed(&entry("a", "one", false).slot, &refused(404, "This model is unavailable for free"));
+        assert_eq!(next(&[], false), "a/two", "one model is left out");
+        line.failed(&entry("a", "two", false).slot, &refused(429, "Rate limit exceeded: free-models-per-day"));
+        assert_eq!(next(&[], false), "b/one", "a day's limit counts for the provider");
+        line.failed(&entry("b", "one", false).slot, &Failure::new(SLOW));
+        assert_eq!(next(&[], false), "b/one", "if all rest, the first one back is asked");
+        let all = [entry("a", "one", false).slot, entry("a", "two", false).slot, entry("b", "one", false).slot];
+        assert_eq!(next(&all, false), "");
+        assert!(line.excuse(None).contains("15 minutes") && !line.excuse(None).contains("429"));
+        assert!(line.excuse(Some(&Failure::new(OFFLINE))).contains("internet"));
+    }
+
+    #[test]
+    fn rests_as_long_as_the_reason_asks() {
+        assert_eq!(rest(&refused(429, "PROMOTION_MODEL_LIMIT_REACHED")), (true, Duration::from_secs(3600)));
+        assert!(!rest(&refused(429, "temporarily rate-limited upstream")).0);
+        assert!(!rest(&refused(404, "No endpoints")).0 && rest(&refused(402, "credits")).0);
+        let asked = Failure { wait: Some(Duration::from_secs(10 * 86400)), ..refused(429, "free-models-per-day") };
+        assert_eq!(rest(&asked).1, Duration::from_secs(86400));
+    }
+
+    #[test]
+    fn puts_good_models_first_and_asks_different_ones() {
+        let line = lineup(Vec::new());
+        line.set("kilo", vec![entry("kilo", "liquid/lfm-3-1.7b:free", false), entry("kilo", "x/brand-new:free", false), entry("kilo", "nvidia/nemotron-3.5-lightning:free", false)]);
+        line.set("openrouter", vec![entry("openrouter", "z-ai/glm-5.2:free", false), entry("openrouter", "nvidia/nemotron-3.5-lightning:free", false)]);
+        let order: Vec<String> = line.line.lock().unwrap().iter().map(|e| key(&e.slot.provider_id, &e.slot.model)).collect();
+        assert_eq!(order, ["openrouter nvidia/nemotron-3.5-lightning:free", "kilo nvidia/nemotron-3.5-lightning:free",
+            "openrouter z-ai/glm-5.2:free", "kilo x/brand-new:free", "kilo liquid/lfm-3-1.7b:free"]);
+        let seats: Vec<String> = line.several(3, &quiet()).into_iter().map(|s| s.model).collect();
+        assert_eq!(seats, ["nvidia/nemotron-3.5-lightning:free", "z-ai/glm-5.2:free", "x/brand-new:free"]);
+    }
+}

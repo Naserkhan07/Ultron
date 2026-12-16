@@ -11,7 +11,7 @@ import type { ReactNode } from "react";
 import { ComposerAttachments } from "@/components/assistant-ui/elements/attachment.aui";
 import { ComposerTriggerPopover } from "@/components/assistant-ui/elements/composer-trigger-popover.aui";
 import { ComposerQuotePreview } from "@/components/assistant-ui/elements/quote.aui";
-import { ModelPicker, ThinkingToggle, ToolPicker } from "../controls";
+import { ThinkingToggle, ToolPicker } from "../controls";
 import { COMMAND_ICONS, HOME_COMMANDS } from "./commands";
 
 export function Composer(): ReactNode {
@@ -57,7 +57,6 @@ export function Composer(): ReactNode {
                     <PlusIcon className="size-4" />
                   </button>
                 </ComposerPrimitive.AddAttachment>
-                <ModelPicker />
                 <ThinkingToggle />
                 <ToolPicker />
               </div>

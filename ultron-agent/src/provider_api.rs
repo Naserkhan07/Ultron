@@ -289,15 +289,6 @@ async fn pool(State(app): AppState, Path(id): Path<String>, Query(q): Query<Hash
         "candidate_count": candidate_count, "families": [], "offset": offset, "limit": limit}))
 }
 
-fn in_use(app: &App, provider_id: &str, model: &str) -> Result<(), Rejected> {
-    match app.providers.active() {
-        Some(slot) if slot.provider_id == provider_id && slot.model == model => {
-            Err(bad("Choose another default model first"))
-        }
-        _ => Ok(()),
-    }
-}
-
 /// Move a model into the list offered in chats.
 fn select(provider: &mut Value, model: Value) {
     if find_model(provider, &["models", "extra_models"], model["id"].as_str().unwrap_or_default()).is_none() {
@@ -327,7 +318,6 @@ async fn update_pool(
         match body["selected"].as_bool() {
             Some(true) => select(p, known),
             Some(false) => {
-                in_use(&app, &id, &model)?;
                 deselect(p, &model);
             }
             None => {}
@@ -353,7 +343,6 @@ async fn select_all(State(app): AppState, Path(id): Path<String>, Json(body): Js
             let chosen: Vec<String> = p["extra_models"].as_array().into_iter().flatten()
                 .filter_map(|m| m["id"].as_str().map(String::from)).collect();
             for model in &chosen {
-                in_use(&app, &id, model)?;
                 deselect(p, model);
             }
         }
@@ -391,7 +380,6 @@ async fn remove_model(State(app): AppState, Path((id, model)): Path<(String, Str
         if find_model(p, &["extra_models"], &model).is_none() {
             return Err(bad(format!("Model '{model}' cannot be removed")));
         }
-        in_use(&app, &id, &model)?;
         list_mut(p, "extra_models").retain(|m| m["id"] != model.as_str());
         Ok(())
     }).map_err(refuse)?;

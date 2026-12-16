@@ -1,0 +1,305 @@
+[
+  {
+    "id": "google-free",
+    "name": "Google Gemini",
+    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://aistudio.google.com/app/apikey",
+    "note": "No card. Google may use what you send to improve its products.",
+    "free_models": [
+      {
+        "id": "gemini-3.5-flash-lite",
+        "sees": true
+      },
+      {
+        "id": "gemini-3.1-flash-lite",
+        "sees": true
+      },
+      {
+        "id": "gemini-2.5-flash-lite",
+        "sees": true
+      },
+      {
+        "id": "gemini-3.8-flash",
+        "sees": true
+      },
+      {
+        "id": "gemini-3.6-flash",
+        "sees": true
+      },
+      {
+        "id": "gemma-4-31b-it",
+        "sees": true
+      },
+      {
+        "id": "gemma-4-26b-a4b-it",
+        "sees": true
+      }
+    ]
+  },
+  {
+    "id": "nvidia",
+    "name": "NVIDIA NIM",
+    "base_url": "https://integrate.api.nvidia.com/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://build.nvidia.com/explore/discover",
+    "note": "Free developer account. For trying things out, not for business use.",
+    "free_models": [
+      {
+        "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "sees": false
+      },
+      {
+        "id": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "sees": true
+      },
+      {
+        "id": "z-ai/glm-5.3-flash",
+        "sees": false
+      },
+      {
+        "id": "minimaxai/minimax-m3.1-flash",
+        "sees": false
+      },
+      {
+        "id": "moonshotai/kimi-k3.1-pro",
+        "sees": false
+      },
+      {
+        "id": "nvidia/nemotron-3-ultra-550b-a55b",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "groq",
+    "name": "Groq",
+    "base_url": "https://api.groq.com/openai/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://console.groq.com/keys",
+    "note": "No card. Very fast, with a small limit per minute and 100 requests a day.",
+    "free_models": [
+      {
+        "id": "qwen/qwen3.8-27b",
+        "sees": true
+      },
+      {
+        "id": "openai/gpt-oss-120b",
+        "sees": false
+      },
+      {
+        "id": "openai/gpt-oss-20b",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "cohere",
+    "name": "Cohere",
+    "base_url": "https://api.cohere.ai/compatibility/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://dashboard.cohere.com/api-keys",
+    "note": "No card. 1,000 requests a month, not for business use.",
+    "free_models": [
+      {
+        "id": "command-a-plus-05-2026",
+        "sees": true
+      },
+      {
+        "id": "command-a-03-2025",
+        "sees": false
+      },
+      {
+        "id": "command-r-plus-08-2024",
+        "sees": false
+      },
+      {
+        "id": "command-r-08-2024",
+        "sees": false
+      },
+      {
+        "id": "command-r7b-12-2024",
+        "sees": false
+      },
+      {
+        "id": "command-a-reasoning-08-2025",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "zai-free",
+    "name": "Z.AI",
+    "base_url": "https://api.z.ai/api/paas/v4",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://z.ai/manage-apikey/apikey-list",
+    "note": "No card. One request at a time.",
+    "free_models": [
+      {
+        "id": "glm-4.7-flash",
+        "sees": false
+      },
+      {
+        "id": "glm-4.5-flash",
+        "sees": false
+      },
+      {
+        "id": "glm-4.6v-flash",
+        "sees": true
+      }
+    ]
+  },
+  {
+    "id": "runcrate",
+    "name": "Runcrate",
+    "base_url": "https://api.runcrate.ai/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://www.runcrate.ai/dashboard/api-keys",
+    "note": "Sign in with a GitHub account at least 30 days old. Weekly limit.",
+    "free_models": [
+      {
+        "id": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "sees": true
+      },
+      {
+        "id": "zai-org/GLM-5.3-Flash",
+        "sees": true
+      },
+      {
+        "id": "Qwen/Qwen3.8-Flash",
+        "sees": false
+      },
+      {
+        "id": "zai-org/GLM-5.3",
+        "sees": false
+      },
+      {
+        "id": "openai/gpt-oss-120b",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "vaaya",
+    "name": "Vaaya",
+    "base_url": "https://vaaya.ai/api/llm/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://vaaya.ai/free-llm-api/key",
+    "note": "Sign in with a GitHub account at least 90 days old.",
+    "free_models": [
+      {
+        "id": "deepseek/deepseek-v4-flash:free",
+        "sees": false
+      },
+      {
+        "id": "google/gemma-4-26b-a4b-it:free",
+        "sees": true
+      },
+      {
+        "id": "openai/gpt-oss-120b:free",
+        "sees": false
+      },
+      {
+        "id": "openai/gpt-oss-20b:free",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "cloudflare",
+    "name": "Cloudflare",
+    "base_url": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://dash.cloudflare.com/profile/api-tokens",
+    "note": "No card. A daily allowance. Needs your account ID as well as a Workers AI token.",
+    "needs_account": true,
+    "free_models": [
+      {
+        "id": "@cf/zai-org/glm-4.7-flash",
+        "sees": false
+      },
+      {
+        "id": "@cf/google/gemma-4-26b-a4b-it",
+        "sees": true
+      },
+      {
+        "id": "@cf/meta/llama-4-scout-17b-16e-instruct",
+        "sees": true
+      },
+      {
+        "id": "@cf/mistralai/mistral-small-3.1-24b-instruct",
+        "sees": true
+      },
+      {
+        "id": "@cf/openai/gpt-oss-120b",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "modelscope-free",
+    "name": "ModelScope",
+    "base_url": "https://api-inference.modelscope.cn/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://modelscope.cn/my/myaccesstoken",
+    "note": "Needs an Alibaba Cloud account and an identity check.",
+    "free_models": [
+      {
+        "id": "Qwen/Qwen3.5-35B-A3B",
+        "sees": false
+      },
+      {
+        "id": "Qwen/Qwen3.5-27B",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "gonka",
+    "name": "Gonka Broker",
+    "base_url": "https://proxy.gonkabroker.com/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://gonkabroker.com",
+    "note": "Needs a phone number. About 1 million tokens a month.",
+    "free_models": [
+      {
+        "id": "deepseek-ai/DeepSeek-V4-Flash-0731",
+        "sees": false
+      },
+      {
+        "id": "zai-org/GLM-5.3-Flash",
+        "sees": false
+      },
+      {
+        "id": "MiniMaxAI/MiniMax-M2.7",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "axforge",
+    "name": "AxForge",
+    "base_url": "https://api.axforge.ai/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://axforge.ai",
+    "note": "Checks a card but charges nothing. 3 million tokens every 30 days. Does not keep what you send.",
+    "free_models": [
+      {
+        "id": "qwen3.8-flash-next",
+        "sees": true
+      },
+      {
+        "id": "glm-5.3-flash",
+        "sees": true
+      },
+      {
+        "id": "mimo-v2.6-flash",
+        "sees": true
+      },
+      {
+        "id": "qwen3.8-27b",
+        "sees": true
+      }
+    ]
+  }
+]

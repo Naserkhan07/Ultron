@@ -92,29 +92,33 @@ experimental: it uses one colour, and small letters may come out unclear. Move t
 
 ## Models and limits
 
-Click the model name to search all models or open the **Free** tab.
+You never choose a model. Ultron keeps the free models of several providers in a line and asks the
+first one. If it is used up, no longer free, broken or silent for 12 seconds, the next one goes on from
+the same point. Ultron reads what is free from the providers' own lists, and never uses a model that
+costs money.
 
 Models answer directly, without thinking first. To choose, open **Settings** (the gear at the top
 right) and switch on **Thinking button**. A **Thinking off** button then appears in the message box;
-click it to let the model think before it answers. A few models cannot stop thinking completely.
+click it to let the model think before it answers. While it is off, models
+that cannot stop thinking are not used.
 
-### Use other providers
+### Add more free models
 
-There is no settings page for this yet. While Ultron is open, run this in PowerShell with your
-own key and the model you want:
+Kilo Code and OpenCode work without an account. Every free account you add makes it less likely that
+all models are used up. Open **Settings** (the gear at the top right), click **Add key**,
+follow the link to get your free key, and paste it. Keys are stored encrypted on your PC.
 
-```powershell
-$ultron = "http://127.0.0.1:8090/api"
-$key = Read-Host "Your OpenRouter key"
+![Settings: the free providers, each with a link to add a key](assets/readme/settings.png)
 
-Invoke-RestMethod "$ultron/models/openrouter/config" -Method Put -ContentType "application/json" `
-  -Body (@{ api_key = $key } | ConvertTo-Json)
+| Provider | What it asks for |
+|---|---|
+| Google Gemini, Groq, Cohere, Z.AI, OpenRouter | An account, no card |
+| NVIDIA NIM | A free developer account |
+| Cloudflare | An account, no card, and your account ID |
+| Runcrate, Vaaya | A GitHub account at least 30 or 90 days old |
+| ModelScope, Gonka Broker, AxForge | An identity check, a phone number, or a card that is not charged |
 
-Invoke-RestMethod "$ultron/models/openrouter/models" -Method Post -ContentType "application/json" `
-  -Body (@{ id = "google/gemma-4-31b-it:free"; name = "Gemma 4 31B" } | ConvertTo-Json)
-```
-
-Use `opencode` or `ollama` in place of `openrouter` for those. Ollama needs no key.
+Free providers may keep or learn from what you send. Read their terms before you share anything private.
 
 ## Better speech recognition
 
@@ -132,7 +136,7 @@ half as many mistakes with Indian English in a noisy room. Both run on your PC.
 
 | Problem | Try |
 |---|---|
-| "Model is unavailable" or no answer | Choose another model. **Kilo Auto (Free Router)** is a good one to test with. |
+| "All free models are busy or used up" | Wait as long as it says, or add another free account in **Settings**. |
 | "Too many requests" | You have used up that provider's free limit. Wait for it to reset, or use another provider. |
 | Wrong words | Speak closer to the microphone, use a headset, and install the bigger recogniser above. |
 | Words you did not say | Something else was heard. Turn the microphone off between questions. |
@@ -141,4 +145,4 @@ half as many mistakes with Indian English in a noisy room. Both run on your PC.
 | "Not running" in the sidebar | Close the window and open `Start Ultron.cmd` again. The log is in `%USERPROFILE%\.ultron\ultron.log`. |
 | It stopped halfway | You turned to another window, or said no to a step. Ask it to go on. |
 | A website wants a sign-in | Ultron works on websites in its own browser window. Sign in there yourself once. |
-| It does the wrong thing | Small free models make mistakes. Try a larger model for longer tasks. |
+| It does the wrong thing | Small free models make mistakes. Ask again in other words, or one step at a time. |

@@ -15,7 +15,7 @@ use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::{App, chat, context, providers::ModelSlot, store::now};
+use crate::{App, chat, context, store::now};
 
 /// Runs remembered for each job.
 const HISTORY: usize = 30;
@@ -444,16 +444,15 @@ async fn execute(app: &Arc<App>, job: &Value) -> Result<(), String> {
     };
     let user_id = target["user_id"].as_str().filter(|u| !u.is_empty()).unwrap_or("default");
 
-    let (chat_id, chosen) = {
+    let chat_id = {
         let mut store = app.store.lock().unwrap();
         let chat_id = store.find_or_create(&session_id, user_id, "console", name);
         let chat = store.get_mut(&chat_id).expect("chat was just found");
         if !shared {
             chat.source = "cron".into();
         }
-        let chosen = chat.model.clone();
         store.save();
-        (chat_id, chosen)
+        chat_id
     };
 
     if job["task_type"] == "text" {
@@ -472,13 +471,6 @@ async fn execute(app: &Arc<App>, job: &Value) -> Result<(), String> {
         return Ok(());
     }
 
-    let request = &job["request"];
-    let picked = [&request["model_slot_override"], &request["request_context"]["model_slot_override"]]
-        .into_iter()
-        .find_map(|v| serde_json::from_value::<ModelSlot>(v.clone()).ok());
-    let slot = picked.or(chosen).or_else(|| app.providers.active()).ok_or("no model is selected")?;
-    app.providers.check(&slot).map_err(|_| format!("the model {}/{} is not available", slot.provider_id, slot.model))?;
-
     let turn = chat::Turn {
         chat_id,
         session_id,
@@ -489,7 +481,7 @@ async fn execute(app: &Arc<App>, job: &Value) -> Result<(), String> {
         isolated: !shared,
         unattended: job["runtime"]["tool_safety"] != true,
     };
-    let running = chat::start(app.clone(), turn, slot).ok_or("that chat is already answering")?;
+    let running = chat::start(app.clone(), turn).ok_or("that chat is already answering")?;
     let limit = job["runtime"]["timeout_seconds"].as_u64().unwrap_or(120).max(1);
     match tokio::time::timeout(Duration::from_secs(limit), running.wait()).await {
         Ok(error) => error.map_or(Ok(()), Err),

@@ -151,6 +151,10 @@ async fn picture(path: &str) -> Option<String> {
     Some(format!("data:{};base64,{}", picture_type(&data)?, STANDARD.encode(&data)))
 }
 
+pub fn has_pictures(messages: &[Value]) -> bool {
+    messages.iter().filter_map(|m| m["content"].as_array()).flatten().any(|part| part["type"] == "image_url")
+}
+
 /// Put the pictures into a request, or leave only the text for a model that
 /// cannot see. Until now they are named by path, to keep saved sizes small.
 pub async fn inline(messages: &mut [Value], vision: bool) {

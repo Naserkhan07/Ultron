@@ -17,7 +17,6 @@ export async function api<T = any>(path: string, method = "GET", body?: unknown)
   return data as T;
 }
 
-export type ModelSlot = { provider_id: string; model: string };
 
 export type Chat = {
   id: string;
@@ -27,7 +26,6 @@ export type Chat = {
   archived: boolean;
   pinned: boolean;
   updated_at: string;
-  model: ModelSlot | null;
 };
 
 /** A saved or streamed entry of a chat, as the agent keeps it. */
