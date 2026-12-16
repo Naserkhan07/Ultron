@@ -107,15 +107,15 @@ fixing common problems.
 | `ultron-agent/src` | The agent: models, tools, approvals, memory, speech (Rust) |
 | `ultron-agent/ui` | The interface (React) |
 | `ultron-agent/launcher` | The app window (Rust) |
-| `src`, `frontend`, `desktop`, `rust`, `docs`, `tests` | Open Ultron, the original Python app this project grew from |
+| `assets/readme` | Pictures and the demo video on this page |
 
 Details for developers are in [ultron-agent/README.md](ultron-agent/README.md), and planned work in
 [ultron-agent/ROADMAP.md](ultron-agent/ROADMAP.md).
 
 ## Licence and credits
 
-Apache License 2.0, see [LICENSE](LICENSE). Ultron is based on Open Ultron and OpenJarvis; their
-notices are in [NOTICE](NOTICE). The interface uses components from
+Apache License 2.0, see [LICENSE](LICENSE). Ultron grew from Open Ultron, which is based on
+OpenJarvis, and still uses its neural orb; their notices are in [NOTICE](NOTICE). The interface uses components from
 [assistant-ui](https://github.com/assistant-ui/assistant-ui) (MIT), desktop control uses
 [agent-desktop](https://github.com/vercel-labs/agent-desktop) (Apache 2.0), and speech runs on
 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache 2.0).
