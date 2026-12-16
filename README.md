@@ -1,30 +1,44 @@
-# Ultron
+<p align="center">
+  <img src="ultron-agent/ui/public/ultron.svg" width="72" alt="">
+</p>
+<h1 align="center">Ultron</h1>
+<p align="center">A personal AI assistant that runs as its own app on your Windows PC.<br>
+Talk to it or type, pick any model, and let it work with your files, apps and browser.</p>
 
-A personal AI assistant that runs as its own app on your Windows PC. Talk to it or type,
-choose any model, and let it work with your files, apps and browser. It asks before it acts.
-
-![Voice Mode: the neural orb while Ultron speaks an answer](assets/readme/voice-mode.png)
+<p align="center">
+  <img src="assets/readme/voice-mode.gif" width="640" alt="Voice Mode: a spoken question, then the orb glows while Ultron speaks the answer">
+</p>
+<p align="center">
+  <a href="assets/readme/ultron-demo.mp4"><b>Watch the 1-minute demo</b></a> (no sound) ·
+  <a href="#install">Install</a> ·
+  <a href="GUIDE.md">User guide</a>
+</p>
 
 ## What it does
 
-- **Voice Mode.** Hands-free: Ultron listens, answers aloud and listens again. Say "stop" or
-  talk over it to interrupt. Open it from the sidebar or with `Alt+Shift+V`.
-- **Dictation.** Click the microphone and your words appear in the message box while you speak.
-- **Any model.** Kilo Code, OpenRouter, OpenCode, Ollama and other providers, with free models
-  in a tab of their own.
-- **Desktop control.** Reads Windows apps through their accessibility tree and presses buttons
-  by name. It takes no screenshots.
-- **Browser control.** Opens pages in a separate browser profile, reads their structure, and
-  clicks, types and extracts text, links and tables.
-- **Files and commands.** Finds, reads, writes and edits files, works with Word and PowerPoint
-  documents, and runs PowerShell commands.
-- **A team of 12 agents.** Architect, researcher, critic, guardian and others give advice on
-  larger jobs. A round table asks up to three models the same question.
-- **Memory.** Keeps facts you ask it to remember and uses them in later chats.
-- **Smart thinking.** The model thinks first only when a question needs it, such as sums, code
-  or plans. That makes simple answers faster and saves your provider's limit.
+| | |
+|---|---|
+| **Voice Mode** | Hands-free. It listens until you have finished, answers aloud, and listens again. Say "stop" or talk over it to interrupt. |
+| **Dictation** | Click the microphone and your words appear in the message box while you speak. |
+| **Any model** | Kilo Code, OpenRouter, OpenCode, Ollama and more. One free model works without an account or key. |
+| **Desktop control** | Reads Windows apps by their structure and presses buttons by name. It takes no screenshots. |
+| **Browser control** | Opens pages in its own browser profile, reads them, clicks, types, and pulls out text, links and tables. |
+| **Files and commands** | Finds, reads, writes and edits files, works with Word and PowerPoint, and runs PowerShell. |
+| **Agent team** | Twelve specialists, such as an architect, a researcher and a critic, advise on bigger jobs. |
+| **Memory** | Remembers what you ask it to and uses it in later chats. |
+| **Smart thinking** | The model thinks first only when a question needs it, which saves time and your provider's limit. |
 
-![Dictation: words appear in the message box while you talk](assets/readme/dictation.png)
+## A closer look
+
+**Dictation.** Words are written while you talk.
+
+![Dictation: words appear in the message box under the glowing orb](assets/readme/dictation.gif)
+
+| Chat with any model | It asks before it acts |
+|---|---|
+| ![A table comparing Python, Rust and Go](assets/readme/chat.png) | ![Ultron waiting for Allow or Deny before running a command](assets/readme/approval.png) |
+| **Start screen** | **Light theme** |
+| ![The start screen with suggestions](assets/readme/home.png) | ![A plan for learning the guitar, in the light theme](assets/readme/light.png) |
 
 ## Install
 
@@ -62,23 +76,8 @@ with "could not compile" and no error in the code, close other programs and run
    and needs no account or API key.
 2. Type a message, or open **Voice Mode** and allow the microphone.
 
-### Use other providers
-
-There is no settings page for this yet. While Ultron is open, run this in PowerShell with your
-own key and the model you want:
-
-```powershell
-$ultron = "http://127.0.0.1:8090/api"
-$key = Read-Host "Your OpenRouter key"
-
-Invoke-RestMethod "$ultron/models/openrouter/config" -Method Put -ContentType "application/json" `
-  -Body (@{ api_key = $key } | ConvertTo-Json)
-
-Invoke-RestMethod "$ultron/models/openrouter/models" -Method Post -ContentType "application/json" `
-  -Body (@{ id = "google/gemma-4-31b-it:free"; name = "Gemma 4 31B" } | ConvertTo-Json)
-```
-
-Use `opencode` or `ollama` in place of `openrouter` for those. Ollama needs no key.
+The [user guide](GUIDE.md) covers voice, shortcuts, other providers, better speech recognition and
+fixing common problems.
 
 ## Privacy and safety
 
@@ -94,11 +93,12 @@ Use `opencode` or `ollama` in place of `openrouter` for those. Ollama needs no k
 
 ## Limits
 
-- Windows only.
+- Windows only, and speech recognition understands only English.
+- Other people or a TV near the microphone can be picked up too.
 - Small free models sometimes misuse tools or give no answer. If that happens, try another one.
 - Providers limit free use, for example by requests per day.
 - Scheduled tasks, skills and MCP connections work in the engine but have no screen yet.
-- No wake word yet.
+- There is no wake word yet.
 
 ## Project layout
 
@@ -107,14 +107,15 @@ Use `opencode` or `ollama` in place of `openrouter` for those. Ollama needs no k
 | `ultron-agent/src` | The agent: models, tools, approvals, memory, speech (Rust) |
 | `ultron-agent/ui` | The interface (React) |
 | `ultron-agent/launcher` | The app window (Rust) |
-| `src`, `frontend`, `desktop`, `rust` | Open Ultron, the original Python app this project grew from |
+| `src`, `frontend`, `desktop`, `rust`, `docs`, `tests` | Open Ultron, the original Python app this project grew from |
 
-More detail is in [ultron-agent/README.md](ultron-agent/README.md), and planned work in
+Details for developers are in [ultron-agent/README.md](ultron-agent/README.md), and planned work in
 [ultron-agent/ROADMAP.md](ultron-agent/ROADMAP.md).
 
 ## Licence and credits
 
 Apache License 2.0, see [LICENSE](LICENSE). Ultron is based on Open Ultron and OpenJarvis; their
 notices are in [NOTICE](NOTICE). The interface uses components from
-[assistant-ui](https://github.com/assistant-ui/assistant-ui) (MIT), and desktop control uses
-[agent-desktop](https://github.com/vercel-labs/agent-desktop) (Apache 2.0).
+[assistant-ui](https://github.com/assistant-ui/assistant-ui) (MIT), desktop control uses
+[agent-desktop](https://github.com/vercel-labs/agent-desktop) (Apache 2.0), and speech runs on
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache 2.0).

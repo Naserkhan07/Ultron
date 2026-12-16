@@ -47,7 +47,7 @@ Its ideas are re-built here instead.
 | Local models and many providers, model choice | yes |
 | Memory recalled every turn with citations | yes (word match; no embeddings yet) |
 | Browser and desktop control | yes, both by structure, without screenshots |
-| Voice: dictation, spoken replies | mic button and read-aloud; no live interruptible voice agent yet |
+| Voice: dictation, spoken replies | yes: dictation, read-aloud and an interruptible Voice Mode |
 | Search engines, Deep Research | one search service; more engines not yet |
 | Token compression for large tool output (RLM) | large output is cut, not compressed or searchable yet |
 | Tool search over many tools (Jev) | not needed yet (about 20 tools) |
