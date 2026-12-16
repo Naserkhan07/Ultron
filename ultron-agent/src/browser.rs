@@ -91,7 +91,7 @@ pub struct Browser {
     http: reqwest::Client,
     /// Ultron's own port. Its page holds the Allow buttons, so the browser
     /// never works there.
-    own_port: u16,
+    pub own_port: u16,
 }
 
 impl Browser {
@@ -141,6 +141,11 @@ impl Browser {
         let page = self.ensure().await?.into_iter().next().ok_or("no browser tab is open")?;
         let ws = page["webSocketDebuggerUrl"].as_str().ok_or("the tab cannot be controlled")?;
         Cdp::connect(ws).await
+    }
+
+    /// Shows one of Ultron's own pages in a plain window of the user's browser.
+    pub async fn window_for(&self, url: &str) -> Result<(), String> {
+        crate::draw::show_page(&program().ok_or("Chrome or Edge is needed for this")?, url)
     }
 
     /// What the field that would get Enter calls itself, and what the buttons

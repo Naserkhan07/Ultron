@@ -19,15 +19,17 @@ Talk to it or type, pick any model, and let it work with your files, apps and br
 | | |
 |---|---|
 | **Voice Mode** | Hands-free. It listens until you have finished, answers aloud, and listens again. Say "stop" or talk over it to interrupt. |
+| **Floating orb** | `Ctrl+Shift+Space` from anywhere: the orb floats over your other apps, so you can talk to Ultron while it works in them. |
 | **Dictation** | Click the microphone and your words appear in the message box while you speak. |
 | **Any model** | Kilo Code, OpenRouter, OpenCode, Ollama and more. One free model works without an account or key. |
 | **Opens anything** | "Open Teams", "open my Gmail", "play Believer on YouTube", "chrome kholo". Simple requests like these run in about a second without a model, so they use none of your limit. |
 | **Desktop control** | Looks at an app's buttons and fields, uses them, and checks the result. It takes no screenshots. |
+| **Drawing** | "Draw a clock showing ten past ten": the model plans the picture once and a pen draws it on Ultron's board. Save it as SVG or PNG. |
 | **Browser control** | Opens pages in its own browser profile, reads them, clicks, types, and pulls out text, links and tables. |
 | **Files and commands** | Finds, reads, writes and edits files, works with Word and PowerPoint, and runs PowerShell. |
 | **Agent team** | Twelve specialists, such as an architect, a researcher and a critic, advise on bigger jobs. |
 | **Memory** | Remembers what you ask it to and uses it in later chats. |
-| **Smart thinking** | The model thinks first only when a question needs it, which saves time and your provider's limit. |
+| **Optional thinking** | Models answer directly, which saves time and your provider's limit. Switch on a thinking button in the settings if you want one. |
 
 ## A closer look
 

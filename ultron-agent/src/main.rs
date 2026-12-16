@@ -9,6 +9,7 @@ mod context;
 mod cron;
 mod cron_api;
 mod desktop;
+mod draw;
 mod gate;
 mod instant;
 mod mcp;
@@ -89,6 +90,7 @@ pub struct App {
     pub desktop: desktop::Desktop,
     pub browser: browser::Browser,
     pub pilot: pilot::Pilot,
+    pub board: draw::Board,
     pub toolbox: toolbox::Toolbox,
     pub thinking: thinking::Thinking,
     pub media: media::Media,
@@ -189,6 +191,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Arc::new(App {
         browser: browser::Browser::new(&data_dir, args.port),
         pilot: Default::default(),
+        board: Default::default(),
         toolbox: toolbox::Toolbox::open(data_dir.join("tools.json")),
         thinking: thinking::Thinking::open(data_dir.join("thinking.json")),
         providers: providers::Providers::new(secret, &data_dir),

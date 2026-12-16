@@ -25,6 +25,8 @@ import { menuContentClass, menuItemClass } from "./styles";
 import { Thread } from "./thread";
 import { VoicePage } from "../voice/voice-page";
 import type { Approval } from "../api";
+import { Settings } from "../controls";
+import { canFloat, toWindow } from "../desktop-window";
 
 const SIDEBAR_REGION_ID = "ultron-sidebar";
 
@@ -32,8 +34,10 @@ export function Shell({
   online,
   approvals,
   answerApproval,
+  chatId,
 }: {
   online: boolean;
+  chatId: string | undefined;
   approvals: Approval[];
   answerApproval: (id: string, approved: boolean) => Promise<void>;
 }): ReactNode {
@@ -74,6 +78,13 @@ export function Shell({
       if (window.matchMedia("(max-width: 767px)").matches)
         onMobileSidebarOpenChange(!mobileSidebarOpen);
       else setSidebarCollapsed(!sidebarCollapsed);
+      return;
+    }
+    if (command === "float") {
+      setMobileSidebarOpen(false);
+      setVoice(false);
+      if (canFloat) toWindow.float(chatId);
+      else toast.info("This works in the Ultron window, not in a browser.");
       return;
     }
     if (command === "voice") {
@@ -231,14 +242,15 @@ export function Shell({
           />
           <button
             type="button"
-            onClick={() => setVoice(!voice)}
-            aria-label="Voice Mode"
-            aria-pressed={voice}
-            title="Voice Mode (Alt+Shift+V)"
+            onClick={() => runCommand(canFloat ? "float" : "voice")}
+            aria-label={canFloat ? "Float over other apps" : "Voice Mode"}
+            aria-pressed={canFloat ? undefined : voice}
+            title={canFloat ? "Floating Ultron (Ctrl+Shift+Space)" : "Voice Mode (Alt+Shift+V)"}
             className="text-muted-foreground hover:text-foreground aria-pressed:text-foreground rounded-control grid size-7 place-items-center transition-colors"
           >
             <AudioLinesIcon className="size-3.5" />
           </button>
+          <Settings />
           <button
             type="button"
             onClick={toggleTheme}
@@ -263,7 +275,16 @@ export function Shell({
         style={{ ["--thread-max-width" as string]: "42rem" }}
       >
         {voice ? (
-          <VoicePage approvals={approvals} answerApproval={answerApproval} onClose={() => setVoice(false)} />
+          <VoicePage
+            onFloat={
+              canFloat
+                ? () => {
+                    setVoice(false);
+                    toWindow.float(chatId);
+                  }
+                : undefined
+            }
+            approvals={approvals} answerApproval={answerApproval} onClose={() => setVoice(false)} />
         ) : (
           <Thread />
         )}

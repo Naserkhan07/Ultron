@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use crate::{
     App, agents,
     context::{self, Summary},
-    browser, gate, instant, mcp, media, pilot, thinking, toolbox,
+    browser, draw, gate, instant, mcp, media, pilot, thinking, toolbox,
     providers::ModelSlot,
     store::now,
     tools,
@@ -396,6 +396,8 @@ async fn approved(app: &App, turn: &Turn, call: &ToolCall, args: &Value, why: &s
     turn.unattended || app.approvals.ask(&turn.session_id, &call.name, args, why).await
 }
 
+const TOOK_OVER: &str = "The user is using the computer now. Do not draw again, here or anywhere else, and open nothing: \
+    tell them in one sentence that the drawing is unfinished and that they can ask for it again.";
 const SAID_NO: &str = "The user said no. Do not try another way round; stop and tell them what was left undone.";
 
 /// Ask if needed, then run one call. Folders that are off limits stay so.
@@ -430,6 +432,17 @@ async fn perform(app: &App, turn: &Turn, slot: &ModelSlot, outside: &[mcp::Offer
             }
         }
         return app.browser.run(&call.name, &args).await;
+    }
+    if call.name == draw::NAME {
+        if app.approvals.refused(&turn.session_id) {
+            return Err(TOOK_OVER.into());
+        }
+        let drawn = draw::run(app, &args).await;
+        if drawn.as_ref().is_err_and(|why| why.ends_with(draw::STOPPED)) {
+            app.approvals.took_over(&turn.session_id);
+            return drawn.map_err(|why| format!("{why}. {TOOK_OVER}"));
+        }
+        return drawn;
     }
     if pilot::is_pilot_tool(&call.name) {
         return app.pilot.run(app, &turn.session_id, &call.name, &args).await.map(tools::truncate);
@@ -495,6 +508,7 @@ async fn converse(
     } else {
         compact(app, &turn.chat_id, slot, &history, &system, overhead).await
     };
+    let mut empty = 0;
     for _ in 0..MAX_STEPS {
         let mut calls = Vec::new();
         let started = output.len();
@@ -513,7 +527,14 @@ async fn converse(
             output.push(block.close(run));
         }
         if calls.is_empty() {
-            return Ok(());
+            if answers(&output[started..]) {
+                return Ok(());
+            }
+            // Busy free models sometimes send nothing at all. Ending here
+            // would look as if the request had been ignored.
+            empty += 1;
+            anyhow::ensure!(empty < 3, "the model sent an empty reply three times; try again or choose another model");
+            continue;
         }
 
         let calls: Vec<ToolCall> = calls
@@ -537,6 +558,11 @@ async fn converse(
         history.extend_from_slice(&output[started..]);
     }
     anyhow::bail!("stopped after {MAX_STEPS} rounds of tool calls")
+}
+
+/// Whether the model said something, and did not only think.
+fn answers(items: &[Value]) -> bool {
+    items.iter().any(|item| item["type"] == "message" && item["content"][0]["text"].as_str().is_some_and(|t| !t.trim().is_empty()))
 }
 
 /// Plain requests such as "open Teams" need no model: they are done at once
@@ -602,7 +628,7 @@ async fn summarise(app: &App, slot: &ModelSlot, transcript: &str) -> anyhow::Res
         "model": slot.model,
         "messages": [{"role": "system", "content": instructions}, {"role": "user", "content": transcript}],
     });
-    let reply: Value = thinking::send(app, slot, request, false).await.map_err(anyhow::Error::msg)?.json().await?;
+    let reply: Value = thinking::send(app, slot, request).await.map_err(anyhow::Error::msg)?.json().await?;
     let text = endpoint.protocol.reply_text(&reply);
     let text = text.trim();
     anyhow::ensure!(!text.is_empty(), "the model returned an empty summary");
@@ -618,12 +644,11 @@ async fn stream_model(
     mut emit: impl FnMut(&'static str, &str),
 ) -> anyhow::Result<()> {
     let endpoint = app.providers.endpoint_for(slot)?;
-    let hard = thinking::needs_thought(thinking::question(&messages));
     let mut body = json!({"model": slot.model, "messages": messages, "stream": true});
     if let Some(definitions) = definitions {
         body["tools"] = definitions.clone();
     }
-    let response = thinking::send(app, slot, body, hard).await.map_err(anyhow::Error::msg)?;
+    let response = thinking::send(app, slot, body).await.map_err(anyhow::Error::msg)?;
 
     let mut bytes = response.bytes_stream();
     let mut lines = SseLines::default();
@@ -712,6 +737,13 @@ mod tests {
         assert_eq!(messages[0]["tool_calls"].as_array().unwrap().len(), 2);
         assert_eq!(messages[1]["tool_call_id"], "a");
         assert_eq!(unanswered(&history).len(), 1);
+    }
+
+    #[test]
+    fn knows_an_empty_reply() {
+        let said = |kind: &str, text: &str| json!({"type": kind, "content": [{"text": text}]});
+        assert!(!answers(&[]) && !answers(&[said("reasoning", "Hm."), said("message", " ")]));
+        assert!(answers(&[said("reasoning", "Hm."), said("message", "Done.")]));
     }
 
     #[test]

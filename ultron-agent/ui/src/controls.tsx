@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { BrainIcon, WrenchIcon } from "lucide-react";
+import { BrainIcon, SettingsIcon, WrenchIcon } from "lucide-react";
 import { useAuiState } from "@assistant-ui/react";
 import { toast } from "sonner";
 import {
@@ -26,52 +26,89 @@ export const ModelContext = createContext<{
 
 const PAGE = 100;
 
-type Thinking = { off: boolean; always: string[] };
+type Thinking = { feature: boolean; on: boolean; always: string[] };
+const NO_THINKING: Thinking = { feature: false, on: false, always: [] };
 
-const ThinkingContext = createContext<{ thinking: Thinking; setOff: (off: boolean) => void }>({
-  thinking: { off: false, always: [] },
-  setOff: () => {},
-});
+const ThinkingContext = createContext<{
+  thinking: Thinking;
+  change: (what: { feature?: boolean; on?: boolean }) => void;
+}>({ thinking: NO_THINKING, change: () => {} });
 
 /** Whether a model cannot answer without thinking. Same naming as src/thinking.rs. */
 const alwaysThinks = (thinking: Thinking, model: string) =>
   thinking.always.includes(model.split("/").pop()!.toLowerCase().replace(/(:free|-free)$/, ""));
 
 export function ThinkingProvider({ children }: { children: ReactNode }) {
-  const [thinking, setThinking] = useState<Thinking>({ off: false, always: [] });
+  const [thinking, setThinking] = useState(NO_THINKING);
   const isRunning = useAuiState((s) => s.thread.isRunning);
   // An answer can show that a model refuses to stop thinking.
   useEffect(() => {
     if (!isRunning) void api<Thinking>("/thinking").then(setThinking, () => {});
   }, [isRunning]);
-  const setOff = (off: boolean) =>
-    void api<Thinking>("/thinking", "PUT", { off }).then(setThinking, (e) => toast.error(String(e.message ?? e)));
-  return <ThinkingContext.Provider value={{ thinking, setOff }}>{children}</ThinkingContext.Provider>;
+  const change = (what: { feature?: boolean; on?: boolean }) =>
+    void api<Thinking>("/thinking", "PUT", what).then(setThinking, (e) => toast.error(String(e.message ?? e)));
+  return <ThinkingContext.Provider value={{ thinking, change }}>{children}</ThinkingContext.Provider>;
 }
 
-/** Thinking about what needs it only, or not at all. */
+/** In the message box, only if the feature is switched on in the settings. */
 export function ThinkingToggle() {
-  const { thinking, setOff } = useContext(ThinkingContext);
+  const { thinking, change } = useContext(ThinkingContext);
   const { model } = useContext(ModelContext);
-  const forced = model !== null && alwaysThinks(thinking, model.model);
+  if (!thinking.feature) return null;
+  const forced = !thinking.on && model !== null && alwaysThinks(thinking, model.model);
   return (
     <Button
       variant="ghost"
       size="sm"
-      aria-pressed={!thinking.off}
-      onClick={() => setOff(!thinking.off)}
+      aria-pressed={thinking.on}
+      onClick={() => change({ on: !thinking.on })}
       title={
         forced
-          ? "This model cannot stop thinking, so it is told to keep it short. Others use less of your limit."
-          : thinking.off
-            ? "The model answers everything directly. Click to let it think about hard questions."
-            : "Thinks only when a question needs it, such as sums, code or plans. Everything else is answered directly. Click to switch thinking off."
+          ? "This model cannot stop thinking completely, so it is told to keep it short."
+          : thinking.on
+            ? "The model thinks before it answers. Slower, and uses more of your limit."
+            : "The model answers directly."
       }
-      className="text-muted-foreground hover:text-foreground rounded-control h-7 gap-1.5 text-[13px] font-normal"
+      className={cn(
+        "rounded-control h-7 gap-1.5 text-[13px] font-normal",
+        thinking.on ? "text-foreground bg-foreground/[0.06]" : "text-muted-foreground hover:text-foreground",
+      )}
     >
       <BrainIcon className="size-3.5" />
-      {forced ? "Always thinks" : thinking.off ? "No thinking" : "Smart thinking"}
+      {thinking.on ? "Thinking on" : "Thinking off"}
     </Button>
+  );
+}
+
+export function Settings() {
+  const { thinking, change } = useContext(ThinkingContext);
+  return (
+    <Popover>
+      <PopoverTrigger
+        render={
+          <button
+            type="button"
+            aria-label="Settings"
+            title="Settings"
+            className="text-muted-foreground hover:text-foreground rounded-control grid size-7 place-items-center transition-colors"
+          />
+        }
+      >
+        <SettingsIcon className="size-3.5" />
+      </PopoverTrigger>
+      <PopoverContent align="end" className="w-80">
+        <h2 className="text-sm font-medium">Settings</h2>
+        <label className="flex cursor-pointer items-start justify-between gap-4">
+          <span>
+            Thinking button
+            <span className="text-muted-foreground mt-0.5 block text-xs leading-relaxed">
+              Adds a Thinking on/off button to the message box. Thinking can help with hard questions, but answers come later.
+            </span>
+          </span>
+          <Switch checked={thinking.feature} onCheckedChange={(feature) => change({ feature })} aria-label="Thinking button" />
+        </label>
+      </PopoverContent>
+    </Popover>
   );
 }
 

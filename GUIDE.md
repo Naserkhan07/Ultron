@@ -15,12 +15,24 @@ Open **Voice Mode** from the sidebar or with `Alt+Shift+V`, and just talk.
 
 | To | Do this |
 |---|---|
-| Ask | Speak. Ultron answers after about two seconds of quiet, and waits longer if you stop in the middle of a sentence. |
+| Ask | Speak. Ultron answers after about a second of quiet, and waits longer if you stop in the middle of a sentence. |
 | Send at once | Press `Enter`. |
 | Add something | Keep talking. If Ultron has only just started thinking, it joins both parts into one question. |
 | Interrupt | Say "stop", talk over it, or press `Space`. |
 | Turn the microphone on or off | Press `Space` or click the orb. |
 | Leave | Press `Esc`. |
+
+### The floating orb
+
+Press `Ctrl+Shift+Space` in any app, or click the sound wave button at the top right of the Ultron window. The big window goes
+away and a small orb stays on top of your other apps, with a line that says what Ultron is doing.
+
+- Talk as in Voice Mode. Click the orb to stop Ultron or to turn the microphone on and off.
+- Drag the orb to move it. **Allow** and **Deny** appear under it when Ultron needs a yes.
+- Press `Ctrl+Shift+Space` again, or the arrows beside the status, to go back with the same chat.
+- The pointer moves to what Ultron is about to press. Move the mouse and it lets go.
+
+The first time, open Voice Mode in the big window once and allow the microphone there.
 
 To dictate into the message box instead, click the **microphone** there. `Enter` sends, and `Esc`
 stops while keeping the text.
@@ -48,6 +60,7 @@ your model when you pause.
 | `Alt+Shift+X` | Archive or restore |
 | `Alt+Shift+H` | Show or hide the sidebar |
 | `Alt+Shift+V` | Voice Mode |
+| `Ctrl+Shift+Space` | Floating orb, from any app |
 | `Alt+Shift+C` | Go to the message box |
 
 ## Things to try
@@ -69,13 +82,21 @@ These are worked out step by step:
 - "Plan a small project to learn Rust, and ask the critic to review the plan."
 - "Ask three models which laptop is better for programming, and combine the answers."
 
+## Drawing
+
+Ask for a clock, a diagram, a logo or a simple scene. A board opens and you watch it being drawn.
+Then ask for changes, such as "make the rim red", or save it there as a picture or SVG.
+
+Ultron can also draw with the mouse in a paint app or drawing website that is open. This is
+experimental: it uses one colour, and small letters may come out unclear. Move the mouse to stop it.
+
 ## Models and limits
 
 Click the model name to search all models or open the **Free** tab.
 
-**Smart thinking** lets the model think first only for questions that need it, such as sums, code
-or plans. Click it to switch thinking off completely. Some models are marked **Always thinks**:
-they use more of your provider's limit even for "hi".
+Models answer directly, without thinking first. To choose, open **Settings** (the gear at the top
+right) and switch on **Thinking button**. A **Thinking off** button then appears in the message box;
+click it to let the model think before it answers. A few models cannot stop thinking completely.
 
 ### Use other providers
 

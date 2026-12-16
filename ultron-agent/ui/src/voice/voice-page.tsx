@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAui, useAuiState } from "@assistant-ui/react";
-import { MicIcon, MicOffIcon, SquareIcon, XIcon } from "lucide-react";
+import { MicIcon, MicOffIcon, PictureInPicture2Icon, SquareIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { Approval } from "../api";
 import { SPOKEN } from "../messages";
 import { microphoneProblem, openEars, type Ears } from "./ears";
 import { createMouth, spoken } from "./mouth";
 import { Orb } from "./orb";
+import { Companion } from "./companion";
 import type { OrbState } from "./orb-states";
 
 /** Saying just one of these stops Ultron, with no answer. */
@@ -16,8 +17,8 @@ const NOISE = /^(you|thank you|thanks|bye|uh|um|hm+)[ .!]*$/i;
 
 /** Quiet after your last words before Ultron answers. Pauses to think are short;
  * one that comes in the middle of a sentence is given longer. */
-const DONE_MS = 1500;
-const UNFINISHED_MS = 3000;
+const DONE_MS = 800;
+const UNFINISHED_MS = 2000;
 const UNFINISHED =
   /(,|\b(and|or|but|so|because|then|if|when|while|that|which|to|of|for|from|with|in|on|at|by|the|a|an|my|your|is|are|was|like|also|about|um|uh|aur|ki|ke|ka|toh|lekin))[ .…]*$/i;
 /** Adding to a question this soon after it was sent makes it one question. */
@@ -29,6 +30,25 @@ const joined = (before: string, text: string) => {
   if (!UNFINISHED.test(before)) return `${before} ${text}`;
   const next = /^I\b/.test(text) ? text : text.charAt(0).toLowerCase() + text.slice(1);
   return `${before.replace(/[ .…]+$/, "")} ${next}`;
+};
+
+/** What a tool does, in words for the status line. */
+const DOING: Record<string, string> = {
+  open: "Opening",
+  look: "Looking",
+  act: "Working",
+  draw: "Drawing",
+  browser: "On the web",
+  "browser axtree": "Reading the page",
+  "browser extract": "Reading the page",
+  "web search": "Searching the web",
+  "web fetch": "Reading a page",
+  "read file": "Reading a file",
+  "write file": "Writing a file",
+  "edit file": "Editing a file",
+  "execute shell command": "Running a command",
+  "consult agent": "Asking a specialist",
+  "round table": "Asking other models",
 };
 
 const wordsOf = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
@@ -58,10 +78,16 @@ export function VoicePage({
   approvals,
   answerApproval,
   onClose,
+  onFloat,
+  floating = false,
 }: {
   approvals: Approval[];
   answerApproval: (id: string, approved: boolean) => Promise<void>;
   onClose: () => void;
+  /** Go on as a small orb over other apps. */
+  onFloat?: (() => void) | undefined;
+  /** This is that small orb. */
+  floating?: boolean;
 }) {
   const aui = useAui();
   const messages = useAuiState((s) => s.thread.messages);
@@ -322,8 +348,8 @@ export function VoicePage({
       ? "Speaking"
       : busy
         ? toolName
-          ? `Using ${toolName}`
-          : "Thinking"
+          ? (DOING[toolName] ?? `Using ${toolName}`)
+          : "Getting your answer"
         : microphone === "on"
           ? "Listening"
           : microphone === "opening"
@@ -337,12 +363,36 @@ export function VoicePage({
   const replyText =
     reply?.role === "assistant" ? spoken(reply.content.map((p) => (p.type === "text" ? p.text : "")).join("\n")) : "";
 
+  if (floating)
+    return (
+      <Companion
+        state={state}
+        label={label}
+        busy={busy || speaking}
+        microphone={microphone}
+        hearing={[queued, draft, live].filter(Boolean).join(" ")}
+        saying={busy || speaking ? (turn ? spoken(answer) : "") : replyText}
+        task={busy && !waiting ? questionText : undefined}
+        problem={problem}
+        approval={approvals[0]}
+        answerApproval={answerApproval}
+        onPress={press}
+        onClose={onClose}
+      />
+    );
+
   return (
     // Always dark: the orb is made of light.
     <section
       aria-label="Voice Mode"
       className="dark text-foreground relative flex h-full flex-col items-center overflow-hidden bg-[radial-gradient(circle_at_50%_40%,#1d0d0d,#0c0b0b_55%,#080808)]"
     >
+      {onFloat ? (
+        <Button variant="outline" size="sm" onClick={onFloat} title="Ctrl+Shift+Space, from anywhere" className="absolute top-3 left-3 z-10">
+          <PictureInPicture2Icon />
+          Float over other apps
+        </Button>
+      ) : null}
       <Button variant="ghost" size="icon" onClick={onClose} aria-label="Close Voice Mode" title="Close (Esc)" className="absolute top-3 right-3 z-10">
         <XIcon />
       </Button>

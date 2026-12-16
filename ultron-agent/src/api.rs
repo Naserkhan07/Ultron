@@ -356,10 +356,11 @@ async fn thinking_view(State(app): AppState) -> Json<Value> {
 }
 
 async fn set_thinking(State(app): AppState, Json(body): Json<Value>) -> Response {
-    let Some(off) = body["off"].as_bool() else {
-        return fail(StatusCode::UNPROCESSABLE_ENTITY, "off must be true or false");
-    };
-    match app.thinking.set(off) {
+    let (feature, on) = (body["feature"].as_bool(), body["on"].as_bool());
+    if feature.is_none() && on.is_none() {
+        return fail(StatusCode::UNPROCESSABLE_ENTITY, "feature or on must be true or false");
+    }
+    match app.thinking.set(feature, on) {
         Ok(()) => Json(app.thinking.view()).into_response(),
         Err(e) => fail(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -445,6 +446,9 @@ pub fn router(app: Arc<App>, console_dir: &std::path::Path) -> Router {
         .route("/chats/{id}/thinking", get(chat_thinking))
         .route("/chats/{id}/model", put(set_chat_model))
         .route("/tools", get(list_tools))
+        .route("/board", get(|State(app): AppState, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+            Json(app.board.view(q.get("known").and_then(|v| v.parse().ok()).unwrap_or(0)))
+        }))
         .route("/thinking", get(thinking_view).put(set_thinking))
         .route("/tools/{name}", put(switch_tool))
         .route("/models", get(list_models))

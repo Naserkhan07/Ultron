@@ -1,11 +1,8 @@
-//! When models think before they answer. Thinking is slow and counts against a
-//! provider's limit, often many times the length of the answer, so a model
-//! thinks only about what needs it: sums, code, plans, comparisons. A greeting
-//! or a small errand is answered directly. Thinking can also be switched off
-//! for everything.
+//! Thinking before an answer. It is slow and counts against a provider's
+//! limit, so models answer directly. Someone who wants it can switch the
+//! feature on in the settings, which puts an on/off button in the message box.
 //!
-//! Models that cannot stop thinking are told to keep it short. The others are
-//! not: in tests that made them skip the working and get sums wrong.
+//! Models that cannot stop thinking are told to keep it short.
 
 use std::{collections::BTreeSet, fs, path::PathBuf, sync::Mutex};
 
@@ -26,7 +23,10 @@ const ALWAYS: [&str; 6] = ["flint-v1.1", "flint-latest", "muse-ember-1.1", "lfm-
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
-    off: bool,
+    /// The feature is there at all.
+    feature: bool,
+    /// The button in the message box.
+    on: bool,
     /// Found out by being refused.
     always: BTreeSet<String>,
 }
@@ -58,14 +58,18 @@ impl Thinking {
         Ok(())
     }
 
-    pub fn set(&self, off: bool) -> std::io::Result<()> {
-        self.change(|s| s.off = off)
+    /// Without the feature there is no button, so thinking goes off with it.
+    pub fn set(&self, feature: Option<bool>, on: Option<bool>) -> std::io::Result<()> {
+        self.change(|s| {
+            s.feature = feature.unwrap_or(s.feature);
+            s.on = s.feature && on.unwrap_or(s.on);
+        })
     }
 
     pub fn view(&self) -> Value {
         let saved = self.saved.lock().unwrap();
         let always: BTreeSet<&str> = ALWAYS.into_iter().chain(saved.always.iter().map(String::as_str)).collect();
-        json!({"off": saved.off, "always": always})
+        json!({"feature": saved.feature, "on": saved.on, "always": always})
     }
 
     fn always(&self, model: &str) -> bool {
@@ -73,57 +77,29 @@ impl Thinking {
         ALWAYS.contains(&name.as_str()) || self.saved.lock().unwrap().always.contains(&name)
     }
 
-    /// Whether the model should think about this.
-    fn thinks(&self, model: &str, hard: bool) -> bool {
-        self.always(model) || (hard && !self.saved.lock().unwrap().off)
+    fn on(&self) -> bool {
+        let saved = self.saved.lock().unwrap();
+        saved.feature && saved.on
     }
 
     /// What to add to a request, in the order to try. Nothing for providers
     /// whose way of saying it is not known.
-    fn wishes(&self, base: &str, model: &str, hard: bool) -> Vec<Value> {
+    fn wishes(&self, base: &str, model: &str, think: bool) -> Vec<Value> {
         let host = reqwest::Url::parse(base).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
         let at = |site: &str| host == site || host.ends_with(&format!(".{site}"));
-        let (off, low) = if at("openrouter.ai") || at("kilo.ai") {
-            (json!({"reasoning": {"enabled": false}}), json!({"reasoning": {"effort": "low"}}))
+        let (off, low, normal) = if at("openrouter.ai") || at("kilo.ai") {
+            (json!({"reasoning": {"enabled": false}}), json!({"reasoning": {"effort": "low"}}), json!({"reasoning": {"effort": "medium"}}))
         } else if at("opencode.ai") || base.contains(":11434") {
-            (json!({"reasoning_effort": "none"}), json!({"reasoning_effort": "low"}))
+            (json!({"reasoning_effort": "none"}), json!({"reasoning_effort": "low"}), json!({"reasoning_effort": "medium"}))
         } else {
             return Vec::new();
         };
-        if self.thinks(model, hard) { vec![low] } else { vec![off, low] }
+        match (think, self.always(model)) {
+            (true, _) => vec![normal],
+            (false, true) => vec![low],
+            (false, false) => vec![off, low],
+        }
     }
-}
-
-/// Whether a request needs working out. Judged here, by its words, because
-/// asking a model would cost a request of its own.
-pub fn needs_thought(text: &str) -> bool {
-    const WORDS: [&str; 62] = [
-        "calculate", "compute", "solve", "prove", "equation", "probability", "percent", "percentage", "average", "profit",
-        "interest", "plan", "objective", "strategy", "design", "architecture", "debug", "bug", "fix", "refactor", "code",
-        "function", "script", "program", "algorithm", "regex", "sql", "compare", "comparison", "versus", "vs", "difference",
-        "analyse", "analyze", "analysis", "evaluate", "optimise", "optimize", "optimal", "decide", "recommend", "better",
-        "best", "cheapest", "tradeoff", "pros", "cons", "logic", "puzzle", "riddle", "estimate", "diagnose", "think",
-        "carefully", "why", "reason", "socho", "soch", "sochkar", "hisaab", "hisab", "kyun",
-    ];
-    let text = text.to_lowercase();
-    if text.len() > 800 || text.contains("```") || text.contains("step by step") {
-        return true;
-    }
-    if text.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word)) {
-        return true;
-    }
-    // Two numbers and a question about an amount, or a sum written out.
-    let numbers = text.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).count();
-    let amount = ["how many", "how much", "how long", "how far", "total", "kitna", "kitne", "kitni", "%"];
-    let tight: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    let sum = tight.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && b"+*/^x=".contains(&w[1]) && w[2].is_ascii_digit());
-    (numbers >= 2 && amount.iter().any(|a| text.contains(a))) || sum
-}
-
-/// The newest message from the user in a request.
-pub fn question(messages: &[Value]) -> &str {
-    let content = messages.iter().rfind(|m| m["role"] == "user").map(|m| &m["content"]);
-    content.and_then(|c| c.as_str().or_else(|| c.as_array()?.iter().find_map(|p| p["text"].as_str()))).unwrap_or_default()
 }
 
 /// Whether a refusal is about the thinking setting and not about the model.
@@ -140,13 +116,14 @@ fn keep_short(body: &mut Value) {
     }
 }
 
-/// Send a chat request. The model thinks first only if it is `hard`, the user
-/// lets it, or it cannot help it. The error is the provider's own words.
-pub async fn send(app: &App, slot: &ModelSlot, mut body: Value, hard: bool) -> Result<Response, String> {
+/// Send a chat request. The model thinks first only if the user switched that
+/// on, or it cannot help it. The error is the provider's own words.
+pub async fn send(app: &App, slot: &ModelSlot, mut body: Value) -> Result<Response, String> {
     let endpoint = app.providers.endpoint_for(slot).map_err(|e| e.to_string())?;
-    let mut tries = if endpoint.protocol == Protocol::OpenAi { app.thinking.wishes(&endpoint.base, &slot.model, hard) } else { Vec::new() };
+    let think = app.thinking.on();
+    let mut tries = if endpoint.protocol == Protocol::OpenAi { app.thinking.wishes(&endpoint.base, &slot.model, think) } else { Vec::new() };
     tries.push(json!({}));
-    if app.thinking.always(&slot.model) {
+    if !think && app.thinking.always(&slot.model) {
         keep_short(&mut body);
     }
     let last = tries.len() - 1;
@@ -181,10 +158,18 @@ mod tests {
         let path = std::env::temp_dir().join(format!("ultron-thinking-{}.json", uuid::Uuid::new_v4()));
         let thinking = Thinking::open(path.clone());
         let kilo = "https://api.kilo.ai/api/gateway";
-        assert_eq!(thinking.wishes(kilo, "nvidia/nemotron:free", true), [json!({"reasoning": {"effort": "low"}})]);
+        assert_eq!(thinking.wishes(kilo, "nvidia/nemotron:free", true), [json!({"reasoning": {"effort": "medium"}})]);
         assert_eq!(thinking.wishes(kilo, "nvidia/nemotron:free", false)[0]["reasoning"]["enabled"], false);
-        thinking.set(true).unwrap();
-        assert_eq!(thinking.wishes(kilo, "nvidia/nemotron:free", true)[0]["reasoning"]["enabled"], false);
+        assert!(!thinking.on(), "off until asked for");
+        thinking.set(None, Some(true)).unwrap();
+        assert!(!thinking.on(), "the button does not exist without the feature");
+        thinking.set(Some(true), None).unwrap();
+        assert!(!thinking.on(), "the feature alone only shows the button");
+        thinking.set(None, Some(true)).unwrap();
+        assert!(thinking.on() && Thinking::open(path.clone()).on());
+        thinking.set(Some(false), None).unwrap();
+        thinking.set(Some(true), None).unwrap();
+        assert!(!thinking.on(), "it comes back switched off");
         assert_eq!(thinking.wishes(kilo, "recursive/flint-v1.1:free", false), [json!({"reasoning": {"effort": "low"}})]);
         assert_eq!(thinking.wishes("https://opencode.ai/zen/v1", "big-pickle", false)[0]["reasoning_effort"], "none");
         assert!(thinking.wishes("https://example.com/v1", "m", false).is_empty());
@@ -192,27 +177,13 @@ mod tests {
 
         thinking.change(|s| _ = s.always.insert(plain("maker/Stubborn-free"))).unwrap();
         let again = Thinking::open(path.clone());
-        assert!(!again.thinks("nvidia/nemotron:free", true) && again.thinks("other/stubborn:free", false));
+        assert!(!again.always("nvidia/nemotron:free") && again.always("other/stubborn:free"));
 
         let mut body = json!({"messages": [{"role": "system", "content": "rules"}, {"role": "user", "content": "hi"}]});
         keep_short(&mut body);
         assert!(body["messages"][0]["content"].as_str().unwrap().contains("only a little"));
         assert_eq!(body["messages"][1]["content"], "hi");
         let _ = fs::remove_file(path);
-    }
-
-    #[test]
-    fn thinks_only_about_what_needs_it() {
-        for easy in ["hi", "Hello, how are you?", "What's the weather in Tokyo today?", "Open Notepad", "Remember that I like green tea",
-            "What is the capital of France?", "List the files in my workspace", "Play the planet video on 2 screens"] {
-            assert!(!needs_thought(easy), "{easy}");
-        }
-        for hard in ["How many pens must it sell at 3 for 10 rupees to make 280?", "what is 48*17", "Fix this bug in my script",
-            "Plan a trip to Goa", "Which is better, Rust or Go?", "Why does my PC restart?", "100 ka 15% kitna hota hai 3 saal me"] {
-            assert!(needs_thought(hard), "{hard}");
-        }
-        let messages = [json!({"role": "user", "content": "old"}), json!({"role": "user", "content": [{"type": "text", "text": "new"}]}), json!({"role": "tool", "content": "x"})];
-        assert_eq!(question(&messages), "new");
     }
 
     #[test]

@@ -370,6 +370,9 @@ export function useUltron() {
     },
   });
 
+  /** Open a chat by its id, also one another window has just made. */
+  const openChat = useCallback((id: string) => void refresh().then(() => open(id)), [refresh, open]);
+
   /** Use a model in this chat, and in chats started from now on. */
   const chooseModel = useCallback(
     async (slot: ModelSlot) => {
@@ -383,5 +386,5 @@ export function useUltron() {
     [chatId],
   );
 
-  return { runtime, model: current?.model ?? active, chooseModel, online, approvals, answerApproval };
+  return { runtime, model: current?.model ?? active, chooseModel, online, approvals, answerApproval, chatId, openChat };
 }

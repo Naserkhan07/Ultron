@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, fs, path::PathBuf, sync::Mutex};
 
 use serde_json::{Value, json};
 
-use crate::{App, agents, browser, pilot, tools};
+use crate::{App, agents, browser, draw, pilot, tools};
 
 pub struct Toolbox {
     path: PathBuf,
@@ -41,6 +41,7 @@ pub fn all(app: &App) -> Vec<Value> {
     let mut list = tools::definitions().as_array().cloned().unwrap_or_default();
     list.extend(agents::definitions());
     list.extend(browser::definitions());
+    list.push(draw::definition());
     if app.desktop.available() {
         // First in the list: small models favour what they see first.
         list.splice(0..0, pilot::definitions());
@@ -56,7 +57,7 @@ fn group(name: &str) -> &'static str {
     match name {
         _ if browser::is_browser_tool(name) => "Browser",
         "web_search" | "web_fetch" => "Web",
-        _ if pilot::is_pilot_tool(name) => "This PC",
+        _ if pilot::is_pilot_tool(name) || name == draw::NAME => "This PC",
         _ if agents::is_agent_tool(name) => "Agent team",
         "remember" | "memory_search" | "make_skill" => "Memory and skills",
         "execute_shell_command" | "get_current_time" => "System",

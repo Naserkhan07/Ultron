@@ -70,6 +70,7 @@ pub fn prompt() -> String {
          2. Websites: to do something on a site (search it, click, fill in, read), use the browser tool \
          and its #ids. Only when the user just wants a site opened or to see it in their own browser, \
          use open. For a plain question, web_search is enough.\n\
+         To draw anything, plan it and call draw once with every shape.\n\
          3. After each act read the screen it returns. If it did not work, look again and try another \
          way: another control, a shortcut, or a web address. Keep going until the task is done.\n\
          4. Then say in one short sentence what you did. Never say something is done unless the screen \
@@ -125,7 +126,7 @@ async fn ask(app: &App, slot: &ModelSlot, system: &str, task: &str) -> Result<St
         "model": slot.model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": clip(task)}],
     });
-    let response = crate::thinking::send(app, slot, request, crate::thinking::needs_thought(task)).await.map_err(|e| format!("{}: {e}", slot.model))?;
+    let response = crate::thinking::send(app, slot, request).await.map_err(|e| format!("{}: {e}", slot.model))?;
     let reply: Value = response.json().await.map_err(|e| e.to_string())?;
     let text = endpoint.protocol.reply_text(&reply);
     let text = text.trim();

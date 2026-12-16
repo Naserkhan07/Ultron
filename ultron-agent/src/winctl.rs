@@ -15,6 +15,26 @@ pub async fn raise(id: &str) -> Result<(), String> {
     tokio::task::spawn_blocking(move || native::raise(&id)).await.map_err(|e| e.to_string())?
 }
 
+/// Moves the pointer to a control, so the user sees what is about to be used.
+/// Only for show: a hand on the mouse wins at once.
+pub async fn glide(x: i32, y: i32) {
+    let _ = tokio::task::spawn_blocking(move || native::glide(x, y)).await;
+}
+
+/// Whether the pen changes direction clearly at `b`.
+fn turns(a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> bool {
+    let angle = |p: (i32, i32), q: (i32, i32)| f64::from(q.1 - p.1).atan2(f64::from(q.0 - p.0));
+    let turn = (angle(b, c) - angle(a, b)).abs();
+    turn.min(std::f64::consts::TAU - turn) > 0.35
+}
+
+/// Draws pen strokes with the mouse. Stops if the user takes the mouse or the
+/// window is no longer in front.
+pub async fn draw(id: &str, strokes: Vec<Vec<(i32, i32)>>) -> Result<(), String> {
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || native::draw(&id, &strokes)).await.map_err(|e| e.to_string())?
+}
+
 /// minimize, maximize, restore or close.
 pub async fn window(id: &str, what: &str) -> Result<(), String> {
     let (id, what) = (id.to_string(), what.to_string());
@@ -62,14 +82,15 @@ pub fn parse_keys(keys: &str) -> Result<Vec<u16>, String> {
 #[cfg(windows)]
 mod native {
     use serde_json::Value;
-    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
     use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-        MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+        MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, IsIconic, IsWindow, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetCursorPos,
+        GetCursorPos, GetForegroundWindow, IsIconic, IsWindow, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetCursorPos,
         SetForegroundWindow, ShowWindow, WM_CLOSE,
     };
     use super::parse_keys;
@@ -104,6 +125,84 @@ mod native {
         }
         // Keys would land in some other window, so this must stop here.
         Err("Windows did not let the window come to the front".into())
+    }
+
+    pub fn glide(x: i32, y: i32) {
+        const STEPS: i32 = 22;
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let mut from = POINT::default();
+            if GetCursorPos(&mut from).is_err() {
+                return;
+            }
+            let mut last = from;
+            for step in 1..=STEPS {
+                let mut now = POINT::default();
+                if GetCursorPos(&mut now).is_err() || (now.x - last.x).abs() > 4 || (now.y - last.y).abs() > 4 {
+                    return; // The user moved it.
+                }
+                // Slow at both ends, like a hand.
+                let t = f64::from(step) / f64::from(STEPS);
+                let eased = t * t * (3.0 - 2.0 * t);
+                last = POINT {
+                    x: from.x + (f64::from(x - from.x) * eased) as i32,
+                    y: from.y + (f64::from(y - from.y) * eased) as i32,
+                };
+                let _ = SetCursorPos(last.x, last.y);
+                std::thread::sleep(std::time::Duration::from_millis(12));
+            }
+        }
+    }
+
+    pub fn draw(id: &str, strokes: &[Vec<(i32, i32)>]) -> Result<(), String> {
+        let hwnd = handle(id)?;
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        for stroke in strokes {
+            let Some(&first) = stroke.first() else { continue };
+            if unsafe { GetForegroundWindow() } != hwnd {
+                return Err("the user turned to another window, so the drawing was stopped".into());
+            }
+            point(first.0, first.1)?;
+            pause(20);
+            send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
+            pause(20);
+            let mut last = first;
+            let mut stopped = false;
+            'stroke: for (at, &next) in stroke.iter().enumerate().skip(1) {
+                // Small steps: some apps join only points that are close.
+                let steps = (next.0 - last.0).abs().max((next.1 - last.1).abs()) / 14 + 1;
+                for step in 1..=steps {
+                    let mut now = POINT::default();
+                    let known = unsafe { GetCursorPos(&mut now) }.is_ok();
+                    let from = (last.0 + (next.0 - last.0) * (step - 1) / steps, last.1 + (next.1 - last.1) * (step - 1) / steps);
+                    if known && ((now.x - from.0).abs() > 30 || (now.y - from.1).abs() > 30) {
+                        stopped = true;
+                        break 'stroke;
+                    }
+                    let to = (last.0 + (next.0 - last.0) * step / steps, last.1 + (next.1 - last.1) * step / steps);
+                    point(to.0, to.1)?;
+                    // A moved cursor alone is not a mouse message everywhere.
+                    send(&[mouse(MOUSEEVENTF_MOVE, 0)])?;
+                    pause(4);
+                }
+                // Apps read the mouse once per picture, about every 16 ms, and
+                // would cut a corner that is passed faster.
+                if stroke.get(at + 1).is_none_or(|&after| super::turns(last, next, after)) {
+                    pause(26);
+                }
+                last = next;
+            }
+            pause(8);
+            send(&[mouse(MOUSEEVENTF_LEFTUP, 0)])?;
+            if stopped {
+                return Err("the user moved the mouse, so the drawing was stopped".into());
+            }
+            pause(12);
+        }
+        Ok(())
     }
 
     pub fn window(id: &str, what: &str) -> Result<(), String> {
@@ -187,6 +286,10 @@ mod native {
 
 #[cfg(not(windows))]
 mod native {
+    pub fn glide(_: i32, _: i32) {}
+    pub fn draw(_: &str, _: &[Vec<(i32, i32)>]) -> Result<(), String> {
+        Err("this tool works on Windows only".into())
+    }
     pub fn raise(_: &str) -> Result<(), String> {
         Err("this tool works on Windows only".into())
     }
@@ -201,6 +304,13 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slows_down_only_at_corners() {
+        assert!(turns((0, 0), (10, 0), (10, 10)) && turns((0, 0), (10, 0), (0, 0)));
+        assert!(!turns((0, 0), (10, 0), (20, 1)) && !turns((10, 1), (0, 0), (-10, 1)));
+    }
+
 
     #[test]
     fn reads_shortcuts() {

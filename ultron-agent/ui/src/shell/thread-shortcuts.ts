@@ -9,6 +9,7 @@ export const threadCommands = [
   { id: "pin", label: "Pin / unpin", shortcut: "Alt ⇧ P" },
   { id: "sidebar", label: "Toggle threads", shortcut: "Alt ⇧ H" },
   { id: "voice", label: "Voice Mode", shortcut: "Alt ⇧ V" },
+  { id: "float", label: "Float over other apps", shortcut: "Ctrl ⇧ Space" },
   { id: "composer", label: "Focus message", shortcut: "Alt ⇧ C" },
 ] as const;
 

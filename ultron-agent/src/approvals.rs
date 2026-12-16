@@ -34,6 +34,11 @@ impl Approvals {
         self.1.lock().unwrap().contains(session_id)
     }
 
+    /// The user took the mouse or went elsewhere, which is a no as well.
+    pub fn took_over(&self, session_id: &str) {
+        self.1.lock().unwrap().insert(session_id.to_string());
+    }
+
     /// Like `ask`, for acting on the screen or a page. After one no the rest
     /// of the request is refused too: models tend to try another way round.
     pub async fn ask_to_act(&self, session_id: &str, tool: &str, args: &Value, why: &str) -> bool {

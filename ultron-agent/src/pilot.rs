@@ -33,6 +33,7 @@ struct Element {
     role: String,
     name: String,
     secret: bool,
+    middle: Option<(i32, i32)>,
 }
 
 impl Element {
@@ -160,6 +161,12 @@ fn parse(line: &str) -> Result<Line, String> {
     }
 }
 
+fn middle(bounds: &Value) -> Option<(i32, i32)> {
+    let [x, y, width, height] = ["x", "y", "width", "height"].map(|k| bounds[k].as_f64());
+    let (width, height) = (width?, height?);
+    (width > 0.0 && height > 0.0).then_some(((x? + width / 2.0) as i32, (y? + height / 2.0) as i32))
+}
+
 /// The numbered controls and the readable text of a window.
 fn read(node: &Value, depth: usize, find: &str, elements: &mut Vec<Element>, lines: &mut Vec<String>) {
     let text = |key: &str| node[key].as_str().unwrap_or_default().trim();
@@ -175,7 +182,7 @@ fn read(node: &Value, depth: usize, find: &str, elements: &mut Vec<Element>, lin
             if elements.len() >= MAX_ELEMENTS {
                 return;
             }
-            elements.push(Element { handle: handle.into(), role: role.into(), name: name.into(), secret });
+            elements.push(Element { handle: handle.into(), role: role.into(), name: name.into(), secret, middle: middle(&node["bounds"]) });
             line += &format!("#{} ", elements.len());
         }
         line += &format!("{role} \"{}\"", context::clip(name, 160));
@@ -333,6 +340,17 @@ impl Pilot {
         }
     }
 
+    /// Shows with the pointer what is about to be used, if it is in view.
+    async fn point(&self, desktop: &Desktop, window: &Window, element: &Element) {
+        let Some((x, y)) = element.middle else { return };
+        let [left, top, width, height] = window.bounds;
+        let inside = f64::from(x) > left && f64::from(x) < left + width && f64::from(y) > top && f64::from(y) < top + height;
+        let in_front = desktop.windows().await.is_ok_and(|all| all.iter().any(|w| w.front && w.id == window.id));
+        if inside && in_front {
+            winctl::glide(x, y).await;
+        }
+    }
+
     fn element(&self, n: usize) -> Result<Element, String> {
         let screen = self.screen.lock().unwrap();
         screen.elements.get(n - 1).cloned().ok_or_else(|| format!("there is no #{n}; look again for the current numbers"))
@@ -359,9 +377,14 @@ impl Pilot {
 
     async fn run_line(&self, desktop: &Desktop, line: &Line, window: &Window) -> Result<(), String> {
         match line {
-            Line::Press(n) => desktop.press(&self.element(*n)?.handle).await,
+            Line::Press(n) => {
+                let element = self.element(*n)?;
+                self.point(desktop, window, &element).await;
+                desktop.press(&element.handle).await
+            }
             Line::TypeIn(n, text) => {
                 let element = self.element(*n)?;
+                self.point(desktop, window, &element).await;
                 self.screen.lock().unwrap().field = element.name.clone();
                 let Err(why) = desktop.fill(&element.handle, text).await else { return Ok(()) };
                 // Not a field Windows can fill, such as a display or a canvas:

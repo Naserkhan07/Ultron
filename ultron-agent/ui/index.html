@@ -6,11 +6,12 @@
     <title>Ultron</title>
     <link rel="icon" type="image/svg+xml" href="/ultron.svg" />
     <script>
+      if (new URLSearchParams(location.search).has("companion")) document.documentElement.classList.add("companion", "dark");
       // Before the first paint, so the page never flashes in the wrong theme.
       (() => {
         const saved = localStorage.getItem("ultron-theme");
         const dark = saved ? saved === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
-        document.documentElement.classList.toggle("dark", dark);
+        if (!document.documentElement.classList.contains("companion")) document.documentElement.classList.toggle("dark", dark);
       })();
     </script>
   </head>

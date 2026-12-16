@@ -101,7 +101,7 @@ impl Desktop {
 
     /// Every control and text of a window, nested.
     pub async fn tree(&self, window: &str) -> Result<Value, String> {
-        let words = ["snapshot", "--window-id", window, "--compact", "--max-depth", "40", "--timeout-ms", "6000"];
+        let words = ["snapshot", "--window-id", window, "--compact", "--include-bounds", "--max-depth", "40", "--timeout-ms", "6000"];
         Ok(self.data(&words).await?["tree"].take())
     }
 

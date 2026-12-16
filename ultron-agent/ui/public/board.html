@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Ultron board</title>
+    <link rel="icon" type="image/svg+xml" href="/ultron.svg" />
+    <style>
+      * { box-sizing: border-box; }
+      html, body { height: 100%; margin: 0; }
+      body { display: flex; flex-direction: column; background: #161614; color: #f5f5f0; font: 14px "Segoe UI", sans-serif; }
+      header { display: flex; align-items: center; gap: 8px; padding: 10px 14px; }
+      h1 { margin: 0 auto 0 0; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      button { padding: 6px 12px; border: 1px solid #ffffff22; border-radius: 8px; background: #ffffff0d; color: inherit; font: inherit; cursor: pointer; }
+      button:hover { background: #ffffff1f; }
+      button:focus-visible { outline: 2px solid #ff5a3c; }
+      main { flex: 1; min-height: 0; display: grid; place-items: center; padding: 0 14px 14px; }
+      svg { width: 100%; height: 100%; }
+      #paper { fill: #fffefb; }
+      #pen { transition: opacity 0.4s; filter: drop-shadow(0 0.4px 0.5px #0006); }
+      p { position: absolute; color: #8a8a83; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1 id="title">Ultron board</h1>
+      <button id="again" type="button">Draw again</button>
+      <button id="svg" type="button" title="Opens in Illustrator, Figma and browsers">Save SVG</button>
+      <button id="png" type="button">Save picture</button>
+    </header>
+    <main>
+      <svg id="sheet" viewBox="-4 -4 108 108" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Drawing">
+        <rect id="paper" x="-4" y="-4" width="108" height="108" rx="2" />
+        <g id="marks"></g>
+        <path id="pen" d="M0 0 L2.4 5.4 L3.2 3.4 L5.4 2.6 Z" fill="#111" stroke="#fff" stroke-width="0.35" opacity="0" />
+      </svg>
+      <p id="empty">Ask Ultron to draw something.</p>
+    </main>
+    <script>
+      const $ = (id) => document.getElementById(id);
+      const NS = "http://www.w3.org/2000/svg";
+      let version = 0, marks = [], title = "Drawing", run = 0;
+
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const put = (x, y) => $("pen").setAttribute("transform", `translate(${x} ${y})`);
+
+      function element(mark) {
+        if (mark.text !== undefined) {
+          const e = document.createElementNS(NS, "text");
+          const [x, y] = mark.points[0];
+          const set = { x, y, fill: mark.color, "font-size": mark.size, "text-anchor": "middle", "dominant-baseline": "central", "font-family": "Segoe UI, Arial, sans-serif" };
+          for (const k in set) e.setAttribute(k, set[k]);
+          e.textContent = mark.text;
+          return e;
+        }
+        const e = document.createElementNS(NS, "path");
+        e.setAttribute("d", "M" + mark.points.map((p) => p.map((n) => n.toFixed(2)).join(" ")).join(" L") + (mark.closed ? " Z" : ""));
+        const set = { fill: mark.fill ?? "none", stroke: mark.color, "stroke-width": mark.width, "stroke-linecap": "round", "stroke-linejoin": "round" };
+        for (const k in set) e.setAttribute(k, set[k]);
+        return e;
+      }
+
+      /** Draws the marks one after another with the pen, in about `total` ms. */
+      async function draw(from) {
+        const mine = ++run;
+        const group = $("marks");
+        while (group.children.length > from) group.lastChild.remove();
+        $("empty").style.display = marks.length ? "none" : "";
+        const parts = marks.slice(from).map(element);
+        if (document.hidden) return group.append(...parts);
+        const length = (e) => (e.getTotalLength ? Math.max(4, e.getTotalLength()) : 14);
+        group.append(...parts);
+        const sizes = parts.map(length);
+        parts.forEach((e) => (e.style.opacity = 0));
+        const all = sizes.reduce((a, b) => a + b, 0);
+        const total = Math.min(9000, 900 + all * 11);
+        $("pen").style.opacity = 1;
+        for (let i = 0; i < parts.length; i++) {
+          const e = parts[i];
+          const time = Math.max(35, (total * sizes[i]) / all);
+          const start = performance.now();
+          const line = e.tagName === "path";
+          const fill = e.getAttribute("fill");
+          if (line) {
+            e.style.strokeDasharray = sizes[i];
+            if (fill !== "none") e.style.fillOpacity = 0;
+          } else put(+e.getAttribute("x"), +e.getAttribute("y"));
+          e.style.opacity = line ? 1 : 0;
+          for (;;) {
+            if (mine !== run) return;
+            const t = Math.min(1, (performance.now() - start) / time);
+            if (line) {
+              const at = e.getPointAtLength(sizes[i] * t);
+              put(at.x, at.y);
+              e.style.strokeDashoffset = sizes[i] * (1 - t);
+            } else e.style.opacity = t;
+            if (t === 1) break;
+            await new Promise(requestAnimationFrame);
+          }
+          if (line) e.style.strokeDasharray = e.style.strokeDashoffset = e.style.fillOpacity = "";
+        }
+        $("pen").style.opacity = 0;
+      }
+
+      async function poll() {
+        for (;;) {
+          try {
+            const now = await (await fetch(`/api/board?known=${version}`)).json();
+            if (now.version !== version && now.marks) {
+              const same = now.marks.length > marks.length && marks.every((m, i) => JSON.stringify(m) === JSON.stringify(now.marks[i]));
+              const from = same ? marks.length : 0;
+              ({ version, marks, title } = now);
+              $("title").textContent = title;
+              document.title = `${title} - Ultron board`;
+              void draw(from);
+            }
+          } catch {}
+          await wait(700);
+        }
+      }
+
+      function file() {
+        const copy = $("sheet").cloneNode(true);
+        copy.querySelector("#pen").remove();
+        copy.querySelector("#paper").setAttribute("fill", "#fffefb");
+        copy.querySelectorAll("*").forEach((e) => e.removeAttribute("style"));
+        copy.setAttribute("width", 1080);
+        copy.setAttribute("height", 1080);
+        return new Blob([copy.outerHTML], { type: "image/svg+xml" });
+      }
+      function save(blob, ending) {
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(blob);
+        a.download = (title.replace(/[^\p{L}\p{N} -]/gu, "").trim() || "Drawing") + ending;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+      }
+      $("again").onclick = () => draw(0);
+      $("svg").onclick = () => save(file(), ".svg");
+      $("png").onclick = async () => {
+        const picture = new Image();
+        picture.src = URL.createObjectURL(file());
+        await picture.decode();
+        const canvas = Object.assign(document.createElement("canvas"), { width: 2160, height: 2160 });
+        canvas.getContext("2d").drawImage(picture, 0, 0, 2160, 2160);
+        canvas.toBlob((blob) => save(blob, ".png"));
+      };
+      void poll();
+    </script>
+  </body>
+</html>
