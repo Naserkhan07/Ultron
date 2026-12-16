@@ -1,6 +1,6 @@
 //! Tool calls waiting for the user's yes or no.
 
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{collections::{HashMap, HashSet}, sync::Mutex, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -8,7 +8,11 @@ use tokio::sync::oneshot;
 const TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
-pub struct Approvals(Mutex<HashMap<String, (Value, oneshot::Sender<bool>)>>);
+pub struct Approvals(
+    Mutex<HashMap<String, (Value, oneshot::Sender<bool>)>>,
+    /// Chats where the user said no to something in the request at hand.
+    Mutex<HashSet<String>>,
+);
 
 /// Removes the request however the wait ends (answered, timed out, chat stopped).
 struct Pending<'a>(&'a Approvals, String);
@@ -20,6 +24,26 @@ impl Drop for Pending<'_> {
 }
 
 impl Approvals {
+    /// A new request from the user: an earlier no was about the one before.
+    pub fn begin(&self, session_id: &str) {
+        self.1.lock().unwrap().remove(session_id);
+    }
+
+    /// Whether the user said no since `begin`.
+    pub fn refused(&self, session_id: &str) -> bool {
+        self.1.lock().unwrap().contains(session_id)
+    }
+
+    /// Like `ask`, for acting on the screen or a page. After one no the rest
+    /// of the request is refused too: models tend to try another way round.
+    pub async fn ask_to_act(&self, session_id: &str, tool: &str, args: &Value, why: &str) -> bool {
+        let yes = !self.refused(session_id) && self.ask(session_id, tool, args, why).await;
+        if !yes {
+            self.1.lock().unwrap().insert(session_id.to_string());
+        }
+        yes
+    }
+
     /// Show the call to the user and wait. Anything but an explicit yes is a no.
     pub async fn ask(&self, session_id: &str, tool: &str, args: &Value, why: &str) -> bool {
         let id = uuid::Uuid::new_v4().to_string();
@@ -87,5 +111,22 @@ mod tests {
         assert!(approvals.answer(&id, "s1", true).is_some());
         assert!(asked.await.unwrap());
         assert!(approvals.list(None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_no_covers_the_rest_of_the_request() {
+        let approvals = Arc::new(Approvals::default());
+        let waiter = approvals.clone();
+        let asked = tokio::spawn(async move { waiter.ask_to_act("s1", "act", &json!({}), "why").await });
+        while approvals.list(None).is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let id = approvals.list(None)[0]["request_id"].as_str().unwrap().to_string();
+        approvals.answer(&id, "s1", false);
+        assert!(!asked.await.unwrap() && approvals.refused("s1") && !approvals.refused("s2"));
+        // Answered at once, without another question.
+        assert!(!approvals.ask_to_act("s1", "browser", &json!({}), "why").await);
+        approvals.begin("s1");
+        assert!(!approvals.refused("s1"));
     }
 }

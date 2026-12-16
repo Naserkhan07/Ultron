@@ -9,6 +9,8 @@ mod context;
 mod cron;
 mod cron_api;
 mod desktop;
+mod gate;
+mod instant;
 mod mcp;
 mod mcp_api;
 mod media;
@@ -21,6 +23,8 @@ mod provider_api;
 mod skill_api;
 mod skills;
 mod speech;
+mod opener;
+mod pilot;
 mod providers;
 mod store;
 mod thinking;
@@ -84,6 +88,7 @@ pub struct App {
     pub cron: cron::Cron,
     pub desktop: desktop::Desktop,
     pub browser: browser::Browser,
+    pub pilot: pilot::Pilot,
     pub toolbox: toolbox::Toolbox,
     pub thinking: thinking::Thinking,
     pub media: media::Media,
@@ -139,8 +144,7 @@ impl App {
         parts.extend(self.skills.prompt());
         parts.push(agents::prompt());
         parts.push(format!(
-            "Your working folder is {}. The operating system is {}. Writing files and running \
-             commands need the user's approval. When the user states a lasting preference or \
+            "Your working folder is {}. The operating system is {}. When the user states a lasting preference or \
              fact, save it with remember; search older notes with memory_search.",
             self.tools.workspace.display(),
             std::env::consts::OS,
@@ -184,6 +188,7 @@ async fn main() -> anyhow::Result<()> {
     let agent_dir = qwenpaw.join("workspaces").join("default");
     let app = Arc::new(App {
         browser: browser::Browser::new(&data_dir, args.port),
+        pilot: Default::default(),
         toolbox: toolbox::Toolbox::open(data_dir.join("tools.json")),
         thinking: thinking::Thinking::open(data_dir.join("thinking.json")),
         providers: providers::Providers::new(secret, &data_dir),
@@ -213,6 +218,8 @@ async fn main() -> anyhow::Result<()> {
     // Only once the port is ours, so a second copy cannot run tasks twice.
     cron::start(app.clone());
     app.speech.warm();
+    let warming = app.clone();
+    tokio::spawn(async move { warming.pilot.opener.refresh().await });
     axum::serve(listener, api::router(app, &args.console_dir))
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;

@@ -116,6 +116,18 @@ fn argument<'a>(args: &'a Value, name: &str) -> Result<&'a str, String> {
     args[name].as_str().ok_or_else(|| format!("missing argument '{name}'"))
 }
 
+/// A short https address of a public site, without much after the `?`.
+fn is_plain_page(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else { return false };
+    let public = url.domain().is_some_and(|host| {
+        let host = host.trim_end_matches('.').to_lowercase();
+        let local = ["local", "localhost", "internal", "lan", "home", "test"];
+        host.contains('.') && !local.contains(&host.rsplit('.').next().unwrap_or_default())
+    });
+    public && url.scheme() == "https" && url.port().is_none() && url.username().is_empty()
+        && url.as_str().len() <= 200 && url.query().unwrap_or_default().len() <= 80
+}
+
 impl Tools {
     fn path(&self, raw: &str) -> PathBuf {
         match raw.strip_prefix("~/").zip(dirs::home_dir()) {
@@ -161,6 +173,9 @@ impl Tools {
             // Search goes to one fixed service; a fetch can reach anywhere, so
             // an address could be used to send data out.
             "web_search" | "get_current_time" => return Access::Allowed,
+            // Plain public pages are read freely. A long address could carry
+            // data out, and a local one could reach devices at home.
+            "web_fetch" if is_plain_page(args["url"].as_str().unwrap_or_default()) => return Access::Allowed,
             "web_fetch" => return Access::Ask("This sends a request to that web address"),
             "memory_search" => return Access::Allowed,
             // Notes are fed to later chats, so one planted by a web page or file
@@ -187,8 +202,11 @@ impl Tools {
                 Access::Ask("This changes a file outside the working folder")
             };
         }
+        // Names of the user's own files; what is in them still asks.
+        let home = dirs::home_dir().filter(|_| matches!(name, "list_dir" | "glob_search"));
         let inside = std::iter::once(&self.workspace)
             .chain(readable)
+            .chain(home.as_ref())
             .filter_map(|folder| resolve(folder))
             .any(|folder| real.starts_with(folder));
         if inside { Access::Allowed } else { Access::Ask("This is outside the working folder") }
@@ -481,6 +499,17 @@ mod tests {
         }
         let tools = Tools { workspace: root.join("work"), agent_dir: root.join("agent"), off_limits: vec![root.join("secret")] };
         (root, tools)
+    }
+
+    #[test]
+    fn reads_public_pages_without_asking() {
+        for free in ["https://example.com/news", "https://en.wikipedia.org/wiki/Rust?action=raw"] {
+            assert!(is_plain_page(free), "{free}");
+        }
+        for asks in ["http://example.com", "https://192.168.1.1/", "https://localhost/x", "https://router.lan", "https://a:b@example.com",
+                     "https://example.com:8443/", "file:///c:/x", &format!("https://example.com/?q={}", "x".repeat(90))] {
+            assert!(!is_plain_page(asks), "{asks}");
+        }
     }
 
     #[test]

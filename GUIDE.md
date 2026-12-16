@@ -52,8 +52,18 @@ your model when you pause.
 
 ## Things to try
 
-- "What apps are open on my PC?"
-- "Open Hacker News in your browser and give me the top five stories with links."
+These run at once, without a model:
+
+- "Open Teams", "open my Gmail", "open the Downloads folder", "chrome kholo"
+- "Search YouTube for lo-fi music", "google train timings to Chennai"
+- "Close Calculator", "maximize Chrome", "show the desktop"
+- "Scroll down", "next tab", "volume up", "pause the music"
+
+These are worked out step by step:
+
+- "Use Calculator to work out 48 times 17."
+- "Open Settings and tell me which edition of Windows I have."
+- "Go to Wikipedia, search for Alan Turing, and tell me when he was born."
 - "Find every PDF in my Documents folder."
 - "Remember that I like short answers."
 - "Plan a small project to learn Rust, and ask the critic to review the plan."
@@ -108,4 +118,6 @@ half as many mistakes with Indian English in a noisy room. Both run on your PC.
 | Ultron hears itself | Use headphones or turn the speakers down. |
 | The microphone does not open | Allow it in Windows Settings > Privacy & security > Microphone. |
 | "Not running" in the sidebar | Close the window and open `Start Ultron.cmd` again. The log is in `%USERPROFILE%\.ultron\ultron.log`. |
-| An app shows no controls | Windows hides them while an app is minimized. Open its window first. |
+| It stopped halfway | You turned to another window, or said no to a step. Ask it to go on. |
+| A website wants a sign-in | Ultron works on websites in its own browser window. Sign in there yourself once. |
+| It does the wrong thing | Small free models make mistakes. Try a larger model for longer tasks. |

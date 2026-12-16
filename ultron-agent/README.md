@@ -74,16 +74,18 @@ on (see Scheduled tasks for tasks with it off).
 | Action | Asks first? |
 |---|---|
 | Read or list inside the working folder | no |
-| Read or list outside it, or on a network path | yes |
+| List files in your own user folder | no |
+| Read outside the working folder, or anything on a network path | yes |
 | Write or edit inside the working folder | no |
 | Write or edit outside it, or on a network path | yes |
 | Run any shell command | yes |
 | Save a note to memory | yes |
 | Search memory | no |
-| Fetch a web page | yes |
+| Fetch a public web page | no, unless the address is long, local or not https |
 | Web search | no |
-| Look at or operate a desktop app | yes, even with tool safety off |
-| Open, click or type in Ultron's own browser | yes, even with tool safety off |
+| Open or look at an app, press a control, type | no |
+| Press something that may send, delete, buy or sign in; close an app; Enter in a chat | yes, even with tool safety off |
+| Open a page, click or type in Ultron's own browser | only where it may send, delete, buy or sign in |
 | Read the page open in that browser | no |
 
 - An unanswered request is denied after 5 minutes, and Stop cancels it.

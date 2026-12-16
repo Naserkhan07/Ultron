@@ -18,7 +18,7 @@ use tokio::sync::watch;
 use crate::{
     App, agents,
     context::{self, Summary},
-    browser, desktop, mcp, media, thinking, toolbox, winctl,
+    browser, gate, instant, mcp, media, pilot, thinking, toolbox,
     providers::ModelSlot,
     store::now,
     tools,
@@ -396,6 +396,8 @@ async fn approved(app: &App, turn: &Turn, call: &ToolCall, args: &Value, why: &s
     turn.unattended || app.approvals.ask(&turn.session_id, &call.name, args, why).await
 }
 
+const SAID_NO: &str = "The user said no. Do not try another way round; stop and tell them what was left undone.";
+
 /// Ask if needed, then run one call. Folders that are off limits stay so.
 async fn perform(app: &App, turn: &Turn, slot: &ModelSlot, outside: &[mcp::Offered], call: &ToolCall) -> Result<String, String> {
     let args: Value = serde_json::from_str(if call.arguments.is_empty() { "{}" } else { &call.arguments })
@@ -404,48 +406,36 @@ async fn perform(app: &App, turn: &Turn, slot: &ModelSlot, outside: &[mcp::Offer
         return Err("The user has switched this tool off".into());
     }
     if browser::is_browser_tool(&call.name) {
-        if browser::needs_approval(&call.name, &args) {
-            let shown = json!({"command": app.browser.describe(&args).await});
-            if !app.approvals.ask(&turn.session_id, &call.name, &shown, "This acts in Ultron's browser").await {
-                return Err("The user did not approve this action".into());
+        if browser::changes_page(&call.name, &args) {
+            let described = app.browser.describe(&args).await;
+            // What is typed may say "send"; only where it goes matters.
+            let target = if args["action"] == "type" { described.split(": ").next().unwrap_or_default() } else { &described };
+            if let gate::Verdict::Ask(why) = gate::press(target) {
+                let shown = json!({"command": described});
+                if !app.approvals.ask_to_act(&turn.session_id, &call.name, &shown, why).await {
+                    return Err(SAID_NO.into());
+                }
+            }
+        }
+        if let Some(element) = browser::presses_enter(&call.name, &args) {
+            if app.approvals.refused(&turn.session_id) {
+                return Err(SAID_NO.into());
+            }
+            let (field, buttons) = app.browser.around_enter(element).await;
+            if let gate::Verdict::Ask(why) = gate::enter_on_page(&field, &buttons) {
+                let shown = json!({"command": format!("press Enter in \"{field}\"\non a page with the buttons: {}", crate::context::clip(&buttons, 200))});
+                if !app.approvals.ask_to_act(&turn.session_id, &call.name, &shown, why).await {
+                    return Err(SAID_NO.into());
+                }
             }
         }
         return app.browser.run(&call.name, &args).await;
     }
-    if desktop::Desktop::is_named_tool(&call.name) && app.desktop.available() {
-        // Asks every time, like the desktop tool: what is on the screen can be
-        // private, and a click can do anything.
-        let shown = json!({"command": desktop::Desktop::describe_named(&call.name, &args)});
-        let why = "This reads or operates apps on your desktop";
-        if !app.approvals.ask(&turn.session_id, &call.name, &shown, why).await {
-            return Err("The user did not approve this action".into());
-        }
-        return app.desktop.run_named(&call.name, &args).await;
-    }
-    if call.name == winctl::NAME {
-        // Pixels and keys can do anything, including press this app's own
-        // Allow button, so every action but wait asks, even in scheduled tasks.
-        if winctl::needs_approval(&args) {
-            let shown = json!({"command": winctl::describe(&args)});
-            let why = "This controls windows, the mouse or the keyboard";
-            if !app.approvals.ask(&turn.session_id, &call.name, &shown, why).await {
-                return Err("The user did not approve this action".into());
-            }
-        }
-        return winctl::run(&args).await;
+    if pilot::is_pilot_tool(&call.name) {
+        return app.pilot.run(app, &turn.session_id, &call.name, &args).await.map(tools::truncate);
     }
     if agents::is_agent_tool(&call.name) {
         return agents::run(app, slot, &call.name, &args).await;
-    }
-    if call.name == desktop::NAME && app.desktop.available() {
-        // Asks every time, even in a task that otherwise runs unasked: a click
-        // can do anything, including approve this app's own requests.
-        let shown = json!({"command": app.desktop.describe(&args).await?});
-        let why = "This looks at or operates apps on your desktop";
-        if !app.approvals.ask(&turn.session_id, &call.name, &shown, why).await {
-            return Err("The user did not approve this action".into());
-        }
-        return app.desktop.run(&args).await;
     }
     if let Some(tool) = outside.iter().find(|t| t.name == call.name) {
         let why = "This runs a tool from an outside MCP server";
@@ -480,6 +470,10 @@ async fn converse(
     output: &mut Vec<Value>,
     open: &mut Option<Block>,
 ) -> anyhow::Result<()> {
+    app.approvals.begin(&turn.session_id);
+    if instantly(app, run, turn, info, output).await {
+        return Ok(());
+    }
     let mut system = app.system_prompt();
     // Recall the notes that match this message, with where each came from.
     if let Some(notes) = crate::memory::recall(&[&app.tools.workspace, &app.tools.agent_dir], &turn.text) {
@@ -543,6 +537,32 @@ async fn converse(
         history.extend_from_slice(&output[started..]);
     }
     anyhow::bail!("stopped after {MAX_STEPS} rounds of tool calls")
+}
+
+/// Plain requests such as "open Teams" need no model: they are done at once
+/// and cost none of the provider's limit.
+async fn instantly(app: &App, run: &Run, turn: &Turn, info: &TurnInfo<'_>, output: &mut Vec<Value>) -> bool {
+    if turn.unattended || !turn.attachments.is_empty() || !app.toolbox.is_on(pilot::OPEN) || !app.toolbox.is_on(pilot::ACT) {
+        return false;
+    }
+    let said = turn.text.trim().strip_prefix(":command[/voice]{name=voice}").unwrap_or(&turn.text);
+    let Some(intent) = instant::read(said) else { return false };
+    let Some((tool, args, result)) = app.pilot.instant(app, intent).await else { return false };
+    let call = ToolCall {
+        id: format!("call_{}", uuid::Uuid::new_v4().simple()),
+        name: tool.into(),
+        arguments: args.to_string(),
+        signature: String::new(),
+    };
+    output.push(tool_request(run, info, output.len(), &call));
+    let answer = match &result {
+        Ok(said) | Err(said) => said.clone(),
+    };
+    output.push(tool_result(run, info, output.len(), &call, result));
+    let mut block = Block::open(run, "message", info.metadata(output.len()));
+    block.append(run, &answer);
+    output.push(block.close(run));
+    true
 }
 
 /// Fold older turns into a summary once the chat is close to the model's limit.

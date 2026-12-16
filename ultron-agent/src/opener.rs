@@ -1,0 +1,335 @@
+//! Opening things by the name a person uses: any app in the Start menu,
+//! including Store apps, a folder, a document, a web page or a known site.
+
+use std::{path::PathBuf, sync::Mutex, time::Duration};
+
+use serde_json::Value;
+use tokio::process::Command;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    /// The name Windows shows and the id it starts the app by.
+    App { name: String, id: String },
+    /// A web page or mail draft, for the user's own browser or mail app.
+    Link { name: String, url: String },
+    Path { name: String, path: PathBuf },
+}
+
+impl Target {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::App { name, .. } | Self::Link { name, .. } | Self::Path { name, .. } => name,
+        }
+    }
+}
+
+const SITES: [(&str, &str, &str); 34] = [
+    ("gmail", "Gmail", "https://mail.google.com"),
+    ("google mail", "Gmail", "https://mail.google.com"),
+    ("mail", "Gmail", "https://mail.google.com"),
+    ("email", "Gmail", "https://mail.google.com"),
+    ("youtube", "YouTube", "https://www.youtube.com"),
+    ("youtube music", "YouTube Music", "https://music.youtube.com"),
+    ("google", "Google", "https://www.google.com"),
+    ("browser", "your browser", "https://www.google.com"),
+    ("google maps", "Google Maps", "https://maps.google.com"),
+    ("maps", "Google Maps", "https://maps.google.com"),
+    ("google drive", "Google Drive", "https://drive.google.com"),
+    ("google docs", "Google Docs", "https://docs.google.com"),
+    ("google sheets", "Google Sheets", "https://sheets.google.com"),
+    ("google calendar", "Google Calendar", "https://calendar.google.com"),
+    ("google photos", "Google Photos", "https://photos.google.com"),
+    ("google meet", "Google Meet", "https://meet.google.com"),
+    ("whatsapp", "WhatsApp Web", "https://web.whatsapp.com"),
+    ("facebook", "Facebook", "https://www.facebook.com"),
+    ("instagram", "Instagram", "https://www.instagram.com"),
+    ("twitter", "X", "https://x.com"),
+    ("linkedin", "LinkedIn", "https://www.linkedin.com"),
+    ("reddit", "Reddit", "https://www.reddit.com"),
+    ("github", "GitHub", "https://github.com"),
+    ("chatgpt", "ChatGPT", "https://chatgpt.com"),
+    ("claude", "Claude", "https://claude.ai"),
+    ("netflix", "Netflix", "https://www.netflix.com"),
+    ("prime video", "Prime Video", "https://www.primevideo.com"),
+    ("hotstar", "Hotstar", "https://www.hotstar.com"),
+    ("amazon", "Amazon", "https://www.amazon.in"),
+    ("flipkart", "Flipkart", "https://www.flipkart.com"),
+    ("spotify", "Spotify", "https://open.spotify.com"),
+    ("wikipedia", "Wikipedia", "https://www.wikipedia.org"),
+    ("hacker news", "Hacker News", "https://news.ycombinator.com"),
+    ("stack overflow", "Stack Overflow", "https://stackoverflow.com"),
+];
+
+/// What people say for what Windows calls something else.
+const ALSO: [(&str, &str); 15] = [
+    ("windows settings", "settings"),
+    ("pc settings", "settings"),
+    ("system settings", "settings"),
+    ("vs code", "visual studio code"),
+    ("vscode", "visual studio code"),
+    ("chrome", "google chrome"),
+    ("teams", "microsoft teams"),
+    ("edge", "microsoft edge"),
+    ("calc", "calculator"),
+    ("files", "file explorer"),
+    ("explorer", "file explorer"),
+    ("my computer", "file explorer"),
+    ("this pc", "file explorer"),
+    ("cmd", "command prompt"),
+    ("store", "microsoft store"),
+];
+
+/// Documents open in their app. Programs and scripts are not started by path.
+const DOCUMENTS: [&str; 26] = [
+    "txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "csv", "ppt", "pptx", "odt", "rtf", "jpg", "jpeg", "png", "gif", "webp",
+    "bmp", "mp3", "wav", "m4a", "mp4", "mkv", "mov", "avi", "zip",
+];
+
+const HELPERS: [&str; 6] = ["uninstall", "readme", "documentation", "website", "release notes", "help"];
+
+fn plain(text: &str) -> String {
+    let kept: String =
+        text.to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '+' || c == '#' { c } else { ' ' }).collect();
+    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// How many letters differ. Speech often gets one or two wrong.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, x) in a.chars().enumerate() {
+        let mut before = row[0];
+        row[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let here = (before + usize::from(x != *y)).min(row[j] + 1).min(row[j + 1] + 1);
+            before = std::mem::replace(&mut row[j + 1], here);
+        }
+    }
+    row[b.len()]
+}
+
+/// The app meant by `wanted`: the best kind of match, then the shortest name.
+fn pick<'a>(apps: &'a [(String, String)], wanted: &str) -> Option<&'a (String, String)> {
+    let wanted = plain(wanted);
+    let wanted = ALSO.iter().find(|(said, _)| *said == wanted).map_or(wanted.as_str(), |(_, name)| *name).to_string();
+    if wanted.is_empty() {
+        return None;
+    }
+    let words: Vec<&str> = wanted.split(' ').collect();
+    let near = wanted.len() / 5;
+    apps.iter()
+        .filter_map(|app| {
+            let name = plain(&app.0);
+            if HELPERS.iter().any(|h| name.contains(h) && !wanted.contains(h)) {
+                return None;
+            }
+            let parts: Vec<&str> = name.split(' ').collect();
+            let grade = if name == wanted {
+                0
+            } else if name.starts_with(&format!("{wanted} ")) {
+                1
+            } else if words.iter().all(|w| parts.contains(w)) {
+                2
+            } else if near > 0 && distance(&name, &wanted) <= near {
+                3
+            } else if near > 0 && words.len() == 1 && parts.iter().any(|p| p.len() >= 5 && distance(p, &wanted) <= near) {
+                4
+            } else {
+                return None;
+            };
+            Some(((grade, name.len()), app))
+        })
+        .min_by_key(|(grade, _)| *grade)
+        .map(|(_, app)| app)
+}
+
+pub fn search_page(youtube: bool, query: &str) -> Target {
+    let (place, base) = match youtube {
+        true => ("YouTube", "https://www.youtube.com/results?search_query="),
+        false => ("Google", "https://www.google.com/search?q="),
+    };
+    let words: String = query
+        .bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' => (b as char).to_string(),
+            b' ' => "+".into(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect();
+    Target::Link { name: format!("{place} results for {query}"), url: format!("{base}{words}") }
+}
+
+fn link(text: &str) -> Option<Target> {
+    let text = text.trim().trim_end_matches(['.', '!', '?']);
+    if text.is_empty() || text.chars().any(|c| c.is_whitespace() || c.is_control() || c == '"') {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    let url = if ["https://", "http://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
+        text.to_string()
+    } else {
+        let host = lower.split(['/', '?', '#']).next()?;
+        let ending = host.rsplit_once('.')?.1;
+        let known = [
+            "com", "org", "net", "in", "io", "ai", "dev", "app", "co", "edu", "gov", "me", "uk", "tv", "info", "xyz", "us", "eu",
+        ];
+        if !known.contains(&ending) || host.contains(['\\', ':', '@']) {
+            return None;
+        }
+        format!("https://{text}")
+    };
+    Some(Target::Link { name: text.to_string(), url })
+}
+
+#[derive(Default)]
+pub struct Opener {
+    apps: Mutex<Vec<(String, String)>>,
+}
+
+impl Opener {
+    /// Windows' own list of what the Start menu can start.
+    pub async fn refresh(&self) {
+        let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; \
+                      ConvertTo-Json -Compress @(Get-StartApps | Select-Object Name,AppID)";
+        let mut command = Command::new("powershell");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", script]).kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000); // No console window.
+        let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(20), command.output()).await else { return };
+        let found: Value = serde_json::from_slice(&output.stdout).unwrap_or_default();
+        let apps: Vec<(String, String)> = found
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|a| Some((a["Name"].as_str()?.trim().to_string(), a["AppID"].as_str()?.to_string())))
+            .filter(|(name, id)| !name.is_empty() && !id.starts_with("http"))
+            .collect();
+        if !apps.is_empty() {
+            *self.apps.lock().unwrap() = apps;
+        }
+    }
+
+    fn app(&self, name: &str) -> Option<Target> {
+        pick(&self.apps.lock().unwrap(), name).map(|(name, id)| Target::App { name: name.clone(), id: id.clone() })
+    }
+
+    pub async fn find(&self, wanted: &str) -> Result<Target, String> {
+        let wanted = wanted.trim().trim_matches('"').trim();
+        if let Some(link) = link(wanted) {
+            return Ok(link);
+        }
+        let path = PathBuf::from(wanted);
+        if path.is_absolute() && !wanted.starts_with(r"\\") && !wanted.starts_with("//") {
+            let ending = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if path.is_dir() || (path.is_file() && DOCUMENTS.contains(&ending.as_str())) {
+                let name = path.file_name().map_or(wanted.to_string(), |n| n.to_string_lossy().into_owned());
+                return Ok(Target::Path { name, path });
+            }
+            return Err(match path.is_file() {
+                true => format!("{wanted} is a program or script; open it by its name in the Start menu instead"),
+                false => format!("{wanted} does not exist"),
+            });
+        }
+        if let Some(app) = self.app(wanted) {
+            return Ok(app);
+        }
+        let said = plain(wanted);
+        if let Some((_, name, url)) = SITES.iter().find(|(site, ..)| *site == said) {
+            return Ok(Target::Link { name: name.to_string(), url: url.to_string() });
+        }
+        let folder = match said.trim_end_matches(" folder") {
+            "downloads" | "download" => dirs::download_dir(),
+            "documents" => dirs::document_dir(),
+            "desktop" => dirs::desktop_dir(),
+            "pictures" => dirs::picture_dir(),
+            "music" => dirs::audio_dir(),
+            "videos" => dirs::video_dir(),
+            "home" => dirs::home_dir(),
+            _ => None,
+        };
+        if let Some(path) = folder {
+            let name = format!("the {} folder", path.file_name().unwrap_or_default().to_string_lossy());
+            return Ok(Target::Path { name, path });
+        }
+        // Something may have been installed since the list was read.
+        self.refresh().await;
+        self.app(wanted).ok_or_else(|| format!("nothing called '{wanted}' is installed, and it is not a known site or folder"))
+    }
+
+    pub fn start(&self, target: &Target) -> Result<(), String> {
+        // Not through cmd, which would read `&` as a second command.
+        let mut command = match target {
+            Target::App { id, .. } => {
+                let mut c = Command::new("explorer.exe");
+                c.arg(format!("shell:AppsFolder\\{id}"));
+                c
+            }
+            Target::Path { path, .. } => {
+                let mut c = Command::new("explorer.exe");
+                c.arg(path);
+                c
+            }
+            Target::Link { url, .. } => {
+                let mut c = Command::new("rundll32.exe");
+                c.args(["url.dll,FileProtocolHandler", url]);
+                c
+            }
+        };
+        command.spawn().map(|_| ()).map_err(|e| format!("Windows could not open it: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apps() -> Vec<(String, String)> {
+        [
+            "Microsoft Teams", "Google Chrome", "Word", "WordPad", "Notepad", "Notepad++", "Uninstall Zoom", "Zoom Workplace",
+            "Calculator", "Visual Studio Code", "Visual Studio Installer", "Settings", "WSL Settings", "File Explorer",
+            "Outlook (classic)",
+        ]
+        .iter()
+        .map(|n| (n.to_string(), format!("id-{n}")))
+        .collect()
+    }
+
+    #[test]
+    fn finds_apps_by_what_people_say() {
+        let apps = apps();
+        for (said, name) in [
+            ("teams", "Microsoft Teams"), ("Chrome", "Google Chrome"), ("word", "Word"), ("notepad", "Notepad"),
+            ("notepad++", "Notepad++"), ("zoom", "Zoom Workplace"), ("vs code", "Visual Studio Code"), ("settings", "Settings"), ("Windows Settings", "Settings"),
+            ("outlook", "Outlook (classic)"), ("calculater", "Calculator"), ("Microsoft Team", "Microsoft Teams"),
+            ("file explorer", "File Explorer"),
+        ] {
+            assert_eq!(pick(&apps, said).map(|a| a.0.as_str()), Some(name), "{said}");
+        }
+        for nothing in ["gmail", "banana", "", "the discussion"] {
+            assert_eq!(pick(&apps, nothing), None, "{nothing}");
+        }
+    }
+
+    #[test]
+    fn reads_links_and_searches() {
+        let url = |t: Option<Target>| match t {
+            Some(Target::Link { url, .. }) => url,
+            _ => String::new(),
+        };
+        assert_eq!(url(link("example.com")), "https://example.com");
+        assert_eq!(url(link("github.com/trending.")), "https://github.com/trending");
+        for not in ["file:///c:/x", "javascript:alert(1)", "report.docx", "ms-settings:", "a b.com", "c:\\x.com"] {
+            assert_eq!(link(not), None, "{not}");
+        }
+        assert_eq!(url(Some(search_page(false, "C++ & Rust"))), "https://www.google.com/search?q=C%2B%2B+%26+Rust");
+    }
+
+    #[tokio::test]
+    async fn opens_documents_but_not_programs_by_path() {
+        let opener = Opener { apps: Mutex::new(apps()) };
+        assert!(matches!(opener.find("Gmail").await, Ok(Target::Link { .. })));
+        assert!(matches!(opener.find("downloads folder").await, Ok(Target::Path { .. })));
+        assert!(opener.find(r"C:\Windows\System32\cmd.exe").await.unwrap_err().contains("program"));
+        assert!(opener.find(r"C:\no\such\thing.txt").await.unwrap_err().contains("exist"));
+    }
+}

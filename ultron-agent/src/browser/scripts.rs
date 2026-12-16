@@ -66,3 +66,11 @@ pub const FILL_JS: &str = r#"function(text) {
   this.dispatchEvent(new Event('input', {bubbles: true}));
   this.dispatchEvent(new Event('change', {bubbles: true}));
 }"#;
+
+/// For the field `this`: its own names, and the labels of its form's buttons.
+pub const AROUND_JS: &str = r#"function() {
+    const names = (e) => ["aria-label", "placeholder", "name", "type", "title", "role"].map((a) => e.getAttribute?.(a)).filter(Boolean).join(" ");
+    const say = (b) => (b.innerText || b.value || b.getAttribute("aria-label") || b.title || "").trim().slice(0, 40);
+    const buttons = [...(this.form || document).querySelectorAll("button, [role=button], input[type=submit]")].slice(0, 200);
+    return { field: names(this), buttons: buttons.map(say).filter(Boolean).join(" | ") };
+}"#;

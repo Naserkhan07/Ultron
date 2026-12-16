@@ -21,7 +21,8 @@ Talk to it or type, pick any model, and let it work with your files, apps and br
 | **Voice Mode** | Hands-free. It listens until you have finished, answers aloud, and listens again. Say "stop" or talk over it to interrupt. |
 | **Dictation** | Click the microphone and your words appear in the message box while you speak. |
 | **Any model** | Kilo Code, OpenRouter, OpenCode, Ollama and more. One free model works without an account or key. |
-| **Desktop control** | Reads Windows apps by their structure and presses buttons by name. It takes no screenshots. |
+| **Opens anything** | "Open Teams", "open my Gmail", "play Believer on YouTube", "chrome kholo". Simple requests like these run in about a second without a model, so they use none of your limit. |
+| **Desktop control** | Looks at an app's buttons and fields, uses them, and checks the result. It takes no screenshots. |
 | **Browser control** | Opens pages in its own browser profile, reads them, clicks, types, and pulls out text, links and tables. |
 | **Files and commands** | Finds, reads, writes and edits files, works with Word and PowerPoint, and runs PowerShell. |
 | **Agent team** | Twelve specialists, such as an architect, a researcher and a critic, advise on bigger jobs. |
@@ -86,8 +87,11 @@ fixing common problems.
 - In Voice Mode your words are sent when you pause, so turn the microphone off when you are
   talking to someone else.
 - Chats, memory and settings are kept in `%USERPROFILE%\.ultron`, and API keys are encrypted.
-- Ultron asks before it runs a command, clicks or types in an app or web page, or changes a file
-  outside its own workspace. It refuses password and card fields in the browser.
+- Ultron asks before anything that may not be undone: sending, deleting, buying, signing in, closing
+  an app, running a command, or changing a file outside its own workspace. One "no" stops the rest of
+  that request. Other clicks and typing do not ask.
+- It never fills in passwords or card details, never types into a terminal, and cannot press its own
+  Allow button. If you turn to another window while it works, it stops instead of following you.
 - An approved command can do anything your Windows account can, so read it before you allow it.
 - Only this PC can reach Ultron; other websites cannot call it.
 
@@ -117,5 +121,6 @@ Details for developers are in [ultron-agent/README.md](ultron-agent/README.md), 
 Apache License 2.0, see [LICENSE](LICENSE). Ultron grew from Open Ultron, which is based on
 OpenJarvis, and still uses its neural orb; their notices are in [NOTICE](NOTICE). The interface uses components from
 [assistant-ui](https://github.com/assistant-ui/assistant-ui) (MIT), desktop control uses
-[agent-desktop](https://github.com/vercel-labs/agent-desktop) (Apache 2.0), and speech runs on
+[agent-desktop](https://github.com/vercel-labs/agent-desktop) (Apache 2.0), the way it operates
+the PC follows [Freefall](https://github.com/walidboulanouar/freefall) (MIT), and speech runs on
 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) (Apache 2.0).

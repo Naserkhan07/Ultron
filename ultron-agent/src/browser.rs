@@ -7,8 +7,8 @@
 //! `browser_axtree` gives the accessibility tree with an id for every control,
 //! `browser_extract` the text, links, tables and form fields.
 //!
-//! Every action but reading the current page and listing tabs asks first.
-//! Password and card fields are refused outright, so Ultron never fills in
+//! Every action answers with the page as it is afterwards. `gate` decides what
+//! asks first: only a click or a field that may send, buy or sign in. Password and card fields are refused outright, so Ultron never fills in
 //! credentials or payment details.
 
 use std::{collections::HashMap, path::PathBuf, time::Duration};
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 mod scripts;
-use scripts::{EXTRACT_JS, FILL_JS, LABEL_JS, TARGET_JS};
+use scripts::{AROUND_JS, EXTRACT_JS, FILL_JS, LABEL_JS, TARGET_JS};
 
 pub const NAME: &str = "browser";
 pub const AXTREE: &str = "browser_axtree";
@@ -32,9 +32,20 @@ pub fn is_browser_tool(name: &str) -> bool {
     matches!(name, NAME | AXTREE | EXTRACT)
 }
 
-/// Reading the page Ultron already has open is free; acting asks.
-pub fn needs_approval(tool: &str, args: &Value) -> bool {
-    tool == NAME && args["action"] != "tabs"
+/// Actions on a control, whose name decides whether the user is asked.
+pub fn changes_page(tool: &str, args: &Value) -> bool {
+    tool == NAME && matches!(args["action"].as_str(), Some("click" | "type"))
+}
+
+/// Whether this presses Enter, and in which element if it names one.
+pub fn presses_enter(tool: &str, args: &Value) -> Option<Option<i64>> {
+    let enter = match args["action"].as_str() {
+        Some("type") => args["enter"] == true,
+        Some("press") => !matches!(args["key"].as_str(), Some("tab" | "escape")),
+        _ => false,
+    };
+    let named = (args["action"] == "type").then(|| args["element"].as_i64()).flatten();
+    (tool == NAME && enter).then_some(named)
 }
 
 pub fn definitions() -> Vec<Value> {
@@ -43,11 +54,12 @@ pub fn definitions() -> Vec<Value> {
             "parameters": {"type": "object", "properties": properties, "required": required}}})
     };
     vec![
-        tool(NAME, "Use Ultron's own browser window (separate profile, not the user's logins): open a URL, click or type into an element by its id from browser_axtree, press a key, scroll, go back, list or switch tabs. Never handles passwords or payment details.",
+        tool(NAME, "Work on websites in Ultron's own browser window, which the user can see: open a URL, click element #id, type text into element #id (with enter true to submit a search), press a key, scroll, go back, list or switch tabs. Every action returns the page with the #ids of its links, buttons and fields. The user signs in there once where a site needs it. Never handles passwords or payment details.",
             json!({"action": {"type": "string", "enum": ACTIONS},
                 "url": {"type": "string"},
-                "element": {"type": "integer", "description": "The #id from browser_axtree"},
+                "element": {"type": "integer", "description": "The #id shown in the page"},
                 "text": {"type": "string"},
+                "enter": {"type": "boolean", "description": "With type: press Enter afterwards, to search or submit"},
                 "key": {"type": "string", "enum": ["enter", "tab", "escape"]},
                 "amount": {"type": "integer", "description": "Screens to scroll; negative scrolls up"},
                 "tab": {"type": "integer", "description": "Number from tabs"}}), &["action"]),
@@ -131,6 +143,22 @@ impl Browser {
         Cdp::connect(ws).await
     }
 
+    /// What the field that would get Enter calls itself, and what the buttons
+    /// of its form say. `element` is None for the field with the cursor.
+    pub async fn around_enter(&self, element: Option<i64>) -> (String, String) {
+        let found = async {
+            let mut cdp = self.connect().await?;
+            match element {
+                Some(id) => cdp.on_node(id, AROUND_JS, json!([])).await,
+                None => cdp.eval(&format!("({AROUND_JS}).call(document.activeElement || document.body)")).await,
+            }
+        };
+        // If it cannot be read, it is treated as something that sends.
+        let found = found.await.unwrap_or_else(|_| json!({"field": "", "buttons": "send"}));
+        let text = |key: &str| found[key].as_str().unwrap_or_default().to_string();
+        (text("field"), text("buttons"))
+    }
+
     /// One line for the approval box, naming the element an id stands for.
     pub async fn describe(&self, args: &Value) -> String {
         let text = |k: &str| args[k].as_str().unwrap_or_default().to_string();
@@ -156,11 +184,8 @@ impl Browser {
     pub async fn run(&self, tool: &str, args: &Value) -> Result<String, String> {
         if tool == AXTREE {
             let mut cdp = self.connect().await?;
-            let place = cdp.eval("document.title + '\\n' + location.href").await?;
-            cdp.call("Accessibility.enable", json!({})).await?;
-            let tree = cdp.call("Accessibility.getFullAXTree", json!({})).await?;
-            let lines = ax_lines(&tree["nodes"], args["interactive_only"] == true, args["contains"].as_str().unwrap_or(""));
-            return Ok(clip(&format!("{}\n{}", place.as_str().unwrap_or(""), lines.join("\n"))));
+            let page = page(&mut cdp, args["interactive_only"] == true, args["contains"].as_str().unwrap_or("")).await?;
+            return Ok(clip(&page));
         }
         if tool == EXTRACT {
             let what = args["what"].as_str().unwrap_or("text");
@@ -181,7 +206,8 @@ impl Browser {
                 let i = args["tab"].as_u64().ok_or("missing argument 'tab'")? as usize;
                 let id = pages.get(i).and_then(|p| p["id"].as_str()).ok_or("no tab with that number")?;
                 self.http.get(format!("{}/json/activate/{id}", Self::base())).send().await.map_err(|e| e.to_string())?;
-                return Ok(format!("Switched to tab {i}"));
+                let mut cdp = self.connect().await?;
+                return Ok(format!("Switched to tab {i}\n\n{}", after(&mut cdp).await));
             }
             _ if !ACTIONS.contains(&action) => return Err(format!("unknown action '{action}'")),
             _ => {}
@@ -191,7 +217,7 @@ impl Browser {
         if action != "open" && is_own(here.as_str().unwrap_or(""), self.own_port) {
             return Err("Refused: that is Ultron's own page".into());
         }
-        match action {
+        let done: Result<String, String> = match action {
             "open" => {
                 let url = args["url"].as_str().ok_or("missing argument 'url'")?;
                 let url = if url.contains("://") { url.to_string() } else { format!("https://{url}") };
@@ -236,6 +262,10 @@ impl Browser {
                 } else {
                     let text = args["text"].as_str().ok_or("missing argument 'text'")?;
                     cdp.on_node(id, FILL_JS, json!([{"value": text}])).await?;
+                    if args["enter"] == true {
+                        cdp.on_node(id, "function() { this.focus(); }", json!([])).await?;
+                        press(&mut cdp, "Enter", 13).await?;
+                    }
                     Ok(format!("Typed {} characters into {label}", text.chars().count()))
                 }
             }
@@ -245,17 +275,44 @@ impl Browser {
                     "escape" => ("Escape", 27),
                     _ => ("Enter", 13),
                 };
-                for kind in ["keyDown", "keyUp"] {
-                    let mut event = json!({"type": kind, "key": key, "code": key, "windowsVirtualKeyCode": vk});
-                    if kind == "keyDown" && key == "Enter" {
-                        event["text"] = json!("\r");
-                    }
-                    cdp.call("Input.dispatchKeyEvent", event).await?;
-                }
-                cdp.settle().await;
+                press(&mut cdp, key, vk).await?;
                 Ok(format!("Pressed {key}"))
             }
+        };
+        let done = done?;
+        Ok(format!("{done}\n\n{}", after(&mut cdp).await))
+    }
+}
+
+async fn press(cdp: &mut Cdp, key: &str, vk: u32) -> Result<(), String> {
+    for kind in ["keyDown", "keyUp"] {
+        let mut event = json!({"type": kind, "key": key, "code": key, "windowsVirtualKeyCode": vk});
+        if kind == "keyDown" && key == "Enter" {
+            event["text"] = json!("\r");
         }
+        cdp.call("Input.dispatchKeyEvent", event).await?;
+    }
+    cdp.settle().await;
+    Ok(())
+}
+
+/// Title, address and contents of the open page, with an #id on every control.
+async fn page(cdp: &mut Cdp, only_active: bool, contains: &str) -> Result<String, String> {
+    let place = cdp.eval("document.title + '\\n' + location.href").await?;
+    cdp.call("Accessibility.enable", json!({})).await?;
+    let tree = cdp.call("Accessibility.getFullAXTree", json!({})).await?;
+    let lines = ax_lines(&tree["nodes"], only_active, contains);
+    Ok(format!("{}\n{}", place.as_str().unwrap_or(""), lines.join("\n")))
+}
+
+/// The page after an action, so the next step needs no extra look.
+async fn after(cdp: &mut Cdp) -> String {
+    match page(cdp, false, "").await {
+        Ok(page) if page.len() > 8_000 => {
+            format!("{}\n[cut here; browser_axtree with contains finds the rest, browser_extract gives the text]", crate::context::clip(&page, 8_000))
+        }
+        Ok(page) => page,
+        Err(why) => format!("The page could not be read: {why}"),
     }
 }
 
@@ -414,11 +471,12 @@ mod tests {
 
     #[test]
     fn asks_except_for_reading() {
-        assert!(!needs_approval(AXTREE, &json!({})));
-        assert!(!needs_approval(EXTRACT, &json!({"what": "links"})));
-        assert!(!needs_approval(NAME, &json!({"action": "tabs"})));
-        assert!(needs_approval(NAME, &json!({"action": "open", "url": "x"})));
-        assert!(needs_approval(NAME, &json!({"action": "type", "element": 1, "text": "hi"})));
+        assert!(!changes_page(AXTREE, &json!({})));
+        assert!(!changes_page(NAME, &json!({"action": "open", "url": "x"})));
+        assert!(changes_page(NAME, &json!({"action": "type", "element": 1, "text": "hi"})));
+        assert_eq!(presses_enter(NAME, &json!({"action": "type", "element": 1, "text": "hi"})), None);
+        assert_eq!(presses_enter(NAME, &json!({"action": "type", "element": 1, "enter": true})), Some(Some(1)));
+        assert_eq!(presses_enter(NAME, &json!({"action": "press"})), Some(None));
     }
 
     #[test]
