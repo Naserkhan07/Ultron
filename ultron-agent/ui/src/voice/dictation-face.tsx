@@ -1,12 +1,14 @@
 import { useEffect } from "react";
 import { useAui, useAuiState } from "@assistant-ui/react";
 import { cn } from "@/lib/utils";
-import { Orb } from "./orb";
+import { Face } from "./face";
 
-/** On the chat screen: the orb, while your words are written in the box. */
-export function DictationOrb({ over }: { over: boolean }) {
+/** On the chat screen: the face, while your words are written in the box. */
+export function DictationFace({ over }: { over: boolean }) {
   const aui = useAui();
   const status = useAuiState((s) => s.composer.dictation?.status.type);
+
+  const text = useAuiState((s) => s.composer.text);
 
   useEffect(() => {
     if (!status) return;
@@ -22,7 +24,7 @@ export function DictationOrb({ over }: { over: boolean }) {
   }, [status, aui]);
 
   if (!status) return null;
-  const orb = (
+  const face = (
     <div className="animate-in fade-in zoom-in-75 pointer-events-auto flex flex-col items-center duration-300">
       <button
         type="button"
@@ -31,9 +33,9 @@ export function DictationOrb({ over }: { over: boolean }) {
         title="Stop listening"
         className="cursor-pointer rounded-full outline-none focus-visible:ring-2"
       >
-        <Orb state={status === "running" ? "listen" : "wake"} grains={60000} className="w-[min(20rem,42vh)]" />
+        <Face state={status === "running" ? "listen" : "wake"} heard={text} className="w-[min(20rem,42vh)]" />
       </button>
-      <p role="status" className="text-muted-foreground -mt-4 mb-4 text-[13px]">
+      <p role="status" className="text-muted-foreground mt-1 mb-4 text-[13px]">
         {status === "running" ? "Listening. Enter sends, Esc stops." : "Opening the microphone…"}
       </p>
     </div>
@@ -44,9 +46,9 @@ export function DictationOrb({ over }: { over: boolean }) {
         "bg-background/85 animate-in fade-in pointer-events-none absolute inset-0 z-10 grid place-items-center pb-28 backdrop-blur-sm duration-200",
       )}
     >
-      {orb}
+      {face}
     </div>
   ) : (
-    <div className="mx-auto">{orb}</div>
+    <div className="mx-auto">{face}</div>
   );
 }

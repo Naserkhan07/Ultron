@@ -301,5 +301,139 @@
         "sees": true
       }
     ]
+  },
+  {
+    "id": "agnes-ai",
+    "name": "Agnes AI",
+    "base_url": "https://apihub.agnes-ai.com/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://agnes-ai.com",
+    "note": "Email / account sign-up (no card). About 30 RPM per account (video 2 RPM), per third-party listings",
+    "free_models": [
+      {
+        "id": "agnes-3.0-flash",
+        "sees": false
+      },
+      {
+        "id": "agnes-2.5-flash",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "aion-labs",
+    "name": "Aion Labs",
+    "base_url": "https://api.aionlabs.ai/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://www.aionlabs.ai/pricing/",
+    "note": "Free account, no card. Not published (daily credit allowance)",
+    "free_models": [
+      {
+        "id": "aion-labs/aion-3.5-mini",
+        "sees": false
+      },
+      {
+        "id": "aion-labs/aion-2.0",
+        "sees": false
+      },
+      {
+        "id": "aion-labs/aion-3.0-mini",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "freeinference",
+    "name": "FreeInference",
+    "base_url": "https://freeinference.org/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://freeinference.org",
+    "note": "Email / account sign-up (no card). Not published (\"generous quota\"; HTTP 429 when rate-limited)",
+    "free_models": [
+      {
+        "id": "deepseek-v4-flash",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "mixlayer",
+    "name": "Mixlayer",
+    "base_url": "https://models.mixlayer.ai/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://docs.mixlayer.com/credits-and-limits",
+    "note": "Email / account sign-up (no card). Per-organization, per-model RPM/TPM (values shown in console only)",
+    "free_models": [
+      {
+        "id": "qwen/qwen3.5-4b-free",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "nlp-cloud",
+    "name": "NLP Cloud",
+    "base_url": "https://api.nlpcloud.io/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://nlpcloud.com/",
+    "note": "Free account, no card. Variable, very limited throughput; 2 parallel requests",
+    "free_models": [
+      {
+        "id": "gpt-oss-120b",
+        "sees": false
+      },
+      {
+        "id": "finetuned-llama-3-70b",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "pollinations-ai",
+    "name": "Pollinations.ai",
+    "base_url": "https://gen.pollinations.ai/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://pollinations.ai",
+    "note": "Free account, no card. API key required (anonymous access removed); no card",
+    "free_models": [
+      {
+        "id": "z-ai/glm-5.3-flash",
+        "sees": false
+      },
+      {
+        "id": "deepseek/deepseek-v4-flash",
+        "sees": false
+      },
+      {
+        "id": "moonshotai/kimi-k2.6",
+        "sees": false
+      },
+      {
+        "id": "mistralai/mistral-large-3",
+        "sees": false
+      },
+      {
+        "id": "openai/gpt-oss-20b",
+        "sees": false
+      }
+    ]
+  },
+  {
+    "id": "sea-lion-api",
+    "name": "SEA-LION API",
+    "base_url": "https://api.sea-lion.ai/v1",
+    "chat_model": "OpenAIChatModel",
+    "key_page": "https://docs.sea-lion.ai/guides/inferencing/api",
+    "note": "Email / account sign-up (no card). 10 requests/minute per user (increase on request: sealion@aisingapore.org)",
+    "free_models": [
+      {
+        "id": "aisingapore/Qwen-SEA-LION-v4.5-27B-IT",
+        "sees": false
+      },
+      {
+        "id": "aisingapore/Llama-SEA-LION-v3.5-70B-R",
+        "sees": false
+      }
+    ]
   }
 ]

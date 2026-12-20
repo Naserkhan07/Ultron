@@ -19,11 +19,15 @@ Talk to it or type, and let it work with your files, apps and browser.</p>
 | | |
 |---|---|
 | **Voice Mode** | Hands-free. It listens until you have finished, answers aloud, and listens again. Say "stop" or talk over it to interrupt. |
-| **Floating orb** | `Ctrl+Shift+Space` from anywhere: the orb floats over your other apps, so you can talk to Ultron while it works in them. |
+| **Floating face** | `Ctrl+Shift+Space` from anywhere: its face floats over your other apps, so you can talk to Ultron while it works in them. |
 | **Dictation** | Click the microphone and your words appear in the message box while you speak. |
 | **Free models in line** | Ultron picks the model. When one is used up, the next goes on from the same point. It never uses one that costs money. |
 | **Opens anything** | "Open Teams", "open my Gmail", "play Believer on YouTube", "chrome kholo". Simple requests like these run in about a second without a model, so they use none of your limit. |
 | **Desktop control** | Looks at an app's buttons and fields, uses them, and checks the result. It takes no screenshots. |
+| **Screen vision** | Live screen capture (Windows Desktop Duplication): for canvases, games and video that have no readable controls, it looks at a picture of the screen or one window, and can wait for the screen to change. It asks once per chat. |
+| **Screen checks** | After every click or key press Ultron compares the screen and reads its text on your PC (Windows' offline OCR), so it knows whether the action worked without using a model. The `watch` tool waits, checking about every 1.5 seconds, for text to appear or a page to settle. Nothing leaves your PC. |
+| **Safety stop** | Press **Escape twice** on your keyboard at any time and Ultron stops using the mouse and keyboard at once. Moving the mouse yourself also stops a click or drawing. The face never appears in Ultron's screenshots. |
+| **Live mode** | For jobs on the screen it cannot do in one go, Ultron works live: after every step it gets the numbered controls of the front window, what changed, and a picture, then decides the next step. It asks first, ends after 10 minutes, and stops when you press Escape twice. |
 | **Drawing** | "Draw a clock showing ten past ten": the model plans the picture once and a pen draws it on Ultron's board. Save it as SVG or PNG. |
 | **Browser control** | Opens pages in its own browser profile, reads them, clicks, types, and pulls out text, links and tables. |
 | **Files and commands** | Finds, reads, writes and edits files, works with Word and PowerPoint, and runs PowerShell. |
@@ -122,7 +126,7 @@ Details for developers are in [ultron-agent/README.md](ultron-agent/README.md), 
 ## Licence and credits
 
 Apache License 2.0, see [LICENSE](LICENSE). Ultron grew from Open Ultron, which is based on
-OpenJarvis, and still uses its neural orb; their notices are in [NOTICE](NOTICE). The interface uses components from
+OpenJarvis; their notices are in [NOTICE](NOTICE). Its face is [visi](https://github.com/joshkim456/visi) (MIT). The interface uses components from
 [assistant-ui](https://github.com/assistant-ui/assistant-ui) (MIT), desktop control uses
 [agent-desktop](https://github.com/vercel-labs/agent-desktop) (Apache 2.0), the way it operates
 the PC follows [Freefall](https://github.com/walidboulanouar/freefall) (MIT), and speech runs on

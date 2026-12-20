@@ -106,7 +106,8 @@ impl Desktop {
     }
 
     pub async fn press(&self, handle: &str) -> Result<(), String> {
-        self.data(&["click", handle, "--timeout-ms", "8000"]).await.map(|_| ())
+        // Without --headed it refuses whatever needs the window in front.
+        self.data(&["click", handle, "--headed", "--timeout-ms", "8000"]).await.map(|_| ())
     }
 
     pub async fn fill(&self, handle: &str, text: &str) -> Result<(), String> {

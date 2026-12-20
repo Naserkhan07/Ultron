@@ -52,3 +52,18 @@ SOFTWARE.
 The list of free model providers in ultron-agent/assets/free_providers.json
 is based on awesome-free-llm-apis (https://github.com/mnfst/awesome-free-llm-apis),
 which is in the public domain (CC0 1.0).
+
+Some of the free AI providers and models in ultron-agent/assets/free_providers.json
+come from "Awesome Free AI APIs" by RitOnchain
+(https://github.com/RitOnchain/awesome-free-ai-apis), whose data is licensed under
+Creative Commons Attribution 4.0 (https://creativecommons.org/licenses/by/4.0/)
+and whose code is under the MIT License. Names, addresses and model ids were
+selected and reformatted; nothing is endorsed by that project.
+
+The emergency stop (ultron-agent/src/takeover.rs), keeping the floating face out of
+screen captures, and the check that a window has not moved before a click follow
+ideas from DeskDive (https://github.com/lymvista/DeskDive), licensed under
+MIT OR Apache-2.0. They are rewritten here; no code is copied.
+
+Ultron's face (ultron-agent/ui/src/voice/face.tsx) is drawn by visi-react
+(https://github.com/joshkim456/visi), MIT License, Copyright (c) 2026 joshkim456.

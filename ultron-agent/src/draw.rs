@@ -89,8 +89,8 @@ pub fn definition() -> Value {
             "title": {"type": "string"},
             "shapes": {"type": "array", "items": {"type": "object"}},
             "add": {"type": "boolean", "description": "Keep what is there and add these shapes"},
-            "where": {"type": "string", "enum": ["board", "app"], "description": "Default board, Ultron's own"},
-            "app": {"type": "string", "description": "With where app: the app or window name; default the one in front"}}}}})
+            "where": {"type": "string", "enum": ["app", "board"], "description": "Default app: the real mouse draws in Paint (opened if no drawing app is open). Use board only if the user asks for Ultron's own board"},
+            "app": {"type": "string", "description": "The drawing app or window name; default a drawing app that is open, else Paint"}}}}})
 }
 
 fn ring(x: f64, y: f64, rx: f64, ry: f64, steps: usize) -> Vec<(f64, f64)> {
@@ -247,16 +247,16 @@ fn plan(shapes: &Value) -> Result<(Vec<Mark>, Vec<String>), String> {
 /// mouse is the only tool. Two digits are a point; a space lifts the pen.
 fn strokes_of(letter: char) -> &'static str {
     match letter.to_ascii_uppercase() {
-        '0' => "1030414536160501 10", '1' => "112026 1636", '2' => "011030414206 0646", '3' => "00402233441536 360605",
-        '4' => "36300444", '5' => "40000232434536160 05", '6' => "3010010516364543321203", '7' => "004016",
-        '8' => "1030413213010110 13040516364534231 3", '9' => "4413020110304145361605", 'A' => "0602204246 0343",
-        'B' => "00063645443303 00304142331 3", 'C' => "4130100105163645", 'D' => "0006264442200 0", 'E' => "40000646 0333",
+        '0' => "103041453616050110", '1' => "112026 1636", '2' => "011030414206 0646", '3' => "00402233441536 360605",
+        '4' => "36300444", '5' => "400002324345361605", '6' => "3010010516364543321203", '7' => "004016",
+        '8' => "1030413213010110 130405163645342313", '9' => "4413020110304145361605", 'A' => "0602204246 0343",
+        'B' => "00063645443303 003041423313", 'C' => "4130100105163645", 'D' => "00062644422000", 'E' => "40000646 0333",
         'F' => "400006 0333", 'G' => "413010010516364543 4323", 'H' => "0006 4046 0343", 'I' => "1030 2026 1636", 'J' => "404536160504",
         'K' => "0006 4003 1246", 'L' => "000646", 'M' => "0600224046", 'N' => "06004640", 'O' => "103041453616050110",
-        'P' => "06003041423303", 'Q' => "103041453616050110 2446", 'R' => "06003041423303 2346", 'S' => "41301001021333444536160 5",
+        'P' => "06003041423303", 'Q' => "103041453616050110 2446", 'R' => "06003041423303 2346", 'S' => "413010010213334445361605",
         'T' => "0040 2026", 'U' => "000516364540", 'V' => "002640", 'W' => "0016223640", 'X' => "0046 4006", 'Y' => "002340 2326",
         'Z' => "00400646", '-' => "1333", '+' => "1333 2224", '.' => "2526", ':' => "2122 2425", '/' => "4006", '%' => "4006 0011 3546",
-        '=' => "1232 1434", '!' => "2024 2526", '?' => "0110304132232 4 2526", '(' => "3021253 6", ')' => "1021251 6", ',' => "2516", '\'' => "2021",
+        '=' => "1232 1434", '!' => "2024 2526", '?' => "01103041322324 2526", '(' => "30212536", ')' => "10212516", ',' => "2516", '\'' => "2021",
         _ => "",
     }
 }
@@ -271,7 +271,7 @@ fn write(text: &str, x: f64, y: f64, size: f64) -> Vec<Vec<(f64, f64)>> {
         for stroke in strokes_of(letter).split(' ') {
             let digits: Vec<f64> = stroke.chars().filter_map(|c| c.to_digit(10)).map(f64::from).collect();
             let points: Vec<(f64, f64)> =
-                digits.chunks_exact(2).map(|p| (start + p[0] * unit, y - size / 2.0 + p[1] * unit)).collect();
+                digits.as_chunks::<2>().0.iter().map(|p| (start + p[0] * unit, y - size / 2.0 + p[1] * unit)).collect();
             if points.len() > 1 {
                 out.push(points);
             }
@@ -360,6 +360,42 @@ async fn in_app(desktop: &Desktop, marks: &[Mark], name: &str) -> Result<String,
     Ok(format!("Drew it in {} with {count} pen strokes.", window.title))
 }
 
+/// The window to draw in: the one asked for, a drawing app that is open, or
+/// Paint, started now. None if Paint is not installed.
+async fn ready_app(desktop: &Desktop, asked: &str) -> Result<Option<String>, String> {
+    let windows = desktop.windows().await?;
+    let paint = ["paint", "ms paint", "mspaint", "microsoft paint"].contains(&asked.trim().to_lowercase().as_str());
+    if !asked.trim().is_empty() && (!paint || Window::pick(&windows, "paint").is_ok()) {
+        return Ok(Some(if paint { "paint".into() } else { asked.to_string() }));
+    }
+    let drawing = |w: &Window| {
+        let label = format!("{} {}", w.app, w.title).to_lowercase();
+        !Place { app: w.app.clone(), title: w.title.clone() }.is_ultron() && DRAWING_APPS.iter().any(|a| label.contains(a))
+    };
+    if let Some(window) = windows.iter().filter(|w| !w.minimized).find(|w| drawing(w) && w.front).or_else(|| windows.iter().find(|w| drawing(w))) {
+        return Ok(Some(window.title.clone()));
+    }
+    let mut command = tokio::process::Command::new("mspaint.exe");
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    match command.spawn() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        started => started.map_err(|e| format!("Paint could not be opened: {e}"))?,
+    };
+    for _ in 0..25 {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if let Some(window) = desktop
+            .windows()
+            .await?
+            .into_iter()
+            .find(|w| w.app.eq_ignore_ascii_case("mspaint.exe") || w.title.to_lowercase().ends_with("- paint"))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            return Ok(Some(window.title));
+        }
+    }
+    Err("Paint did not open within 10 seconds".into())
+}
+
 pub async fn run(app: &App, args: &Value) -> Result<String, String> {
     let (marks, problems) = plan(&args["shapes"])?;
     let title = args["title"].as_str().unwrap_or("Drawing");
@@ -367,14 +403,19 @@ pub async fn run(app: &App, args: &Value) -> Result<String, String> {
         return Err("Ultron does not draw signatures".into());
     }
     let count = marks.len();
-    let mut said = if args["where"] == "app" {
-        in_app(&app.desktop, &marks, args["app"].as_str().unwrap_or_default()).await?
+    let on_board = args["where"] == "board";
+    let name = if on_board { None } else { ready_app(&app.desktop, args["app"].as_str().unwrap_or_default()).await? };
+    let mut said = if let Some(name) = &name {
+        in_app(&app.desktop, &marks, name).await?
     } else {
         if !app.board.show(crate::context::clip(title, 80), marks, args["add"] == true) {
             app.browser.window_for(&format!("http://127.0.0.1:{}/board.html", app.browser.own_port)).await?;
         }
         format!("Drew \"{title}\" on the board, {count} parts. The user sees it now and can save it there.")
     };
+    if name.is_none() && !on_board {
+        said += " Paint is not installed on this PC, so it was drawn on Ultron's board instead; tell the user.";
+    }
     for problem in problems {
         said += &format!(" Note: {problem}.");
     }
@@ -424,6 +465,9 @@ mod tests {
     #[test]
     fn writes_letters_and_stays_on_the_canvas() {
         for letter in "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-+.:/%=!?(),'".chars() {
+            for part in strokes_of(letter).split(' ') {
+                assert!(part.len() >= 4 && part.len() % 2 == 0, "bad stroke '{part}' in '{letter}'");
+            }
             let strokes = write(&letter.to_string(), 50.0, 50.0, 6.0);
             assert!(!strokes.is_empty(), "{letter}");
             assert!(strokes.iter().flatten().all(|p| (45.0..=55.0).contains(&p.0) && (46.0..=54.0).contains(&p.1)), "{letter}");

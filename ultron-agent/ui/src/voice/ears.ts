@@ -26,7 +26,7 @@ const TAP = `registerProcessor("tap", class extends AudioWorkletProcessor {
   }
 });`;
 
-/** How loud the microphone is now, 0 to 1. The orb reads it every frame. */
+/** How loud the microphone is now, 0 to 1. Read while it listens. */
 export const microphone = { level: 0 };
 
 function wav(frames: Float32Array[]): Blob {

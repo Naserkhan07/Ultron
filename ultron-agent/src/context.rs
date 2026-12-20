@@ -13,6 +13,8 @@ const TRIGGER: f64 = 0.8;
 const KEEP: f64 = 0.1;
 /// Tool results kept whole, counting from the newest.
 const RECENT_RESULTS: usize = 2;
+/// Screen captures kept in the request, counting from the newest.
+const RECENT_SCREENS: usize = 2;
 const OLD_RESULT_BYTES: usize = 3_000;
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -56,7 +58,7 @@ pub fn clip(text: &str, max: usize) -> &str {
 
 /// A message's text, plus a line for each attachment. A picture is also named
 /// by its path, to be put into the request just before it is sent.
-fn content(message: &Value) -> Value {
+fn content(message: &Value, pictures_too: bool) -> Value {
     let mut text = message_text(message);
     let mut pictures = Vec::new();
     for part in message["content"].as_array().into_iter().flatten() {
@@ -66,7 +68,7 @@ fn content(message: &Value) -> Value {
             }
             text.push_str(&note);
         }
-        if part["type"] == "image" {
+        if part["type"] == "image" && pictures_too {
             pictures.push(json!({"type": "image_url", "image_url": {"url": part["image_url"]}}));
         }
     }
@@ -77,15 +79,26 @@ fn content(message: &Value) -> Value {
     json!(pictures)
 }
 
+/// Whether `message` is an internal screen capture added mid-turn for the model,
+/// rather than a message sent by the user.
+pub fn is_screen_message(message: &Value) -> bool {
+    message["metadata"]["screen"] == true
+        || message["content"].as_array().is_some_and(|p| p.iter().any(|x| x["screen"] == true))
+}
+
 /// Stored messages in the provider's format (reasoning is not sent back).
 pub fn conversation(history: &[Value]) -> Vec<Value> {
     let results = history.iter().filter(|m| m["type"] == "plugin_call_output").count();
     let mut seen = 0;
     let mut messages: Vec<Value> = Vec::new();
-    for item in history {
+    // Only the newest screen captures are sent again: older ones cost a lot
+    // and show a screen that is gone.
+    let screens: Vec<usize> = history.iter().enumerate().filter(|(_, m)| is_screen_message(m)).map(|(i, _)| i).collect();
+    let stale: Vec<usize> = screens[..screens.len().saturating_sub(RECENT_SCREENS)].to_vec();
+    for (at, item) in history.iter().enumerate() {
         let data = &item["content"][0]["data"];
         match item["type"].as_str() {
-            Some("message") => messages.push(json!({"role": item["role"], "content": content(item)})),
+            Some("message") => messages.push(json!({"role": item["role"], "content": content(item, !stale.contains(&at))})),
             Some("plugin_call") => {
                 let mut call = json!({"id": data["call_id"], "type": "function",
                     "function": {"name": data["name"], "arguments": data["arguments"]}});
@@ -151,9 +164,9 @@ pub fn plan(system: &str, history: &[Value], summary: Option<&Summary>, window: 
         return None;
     }
     let live = live(history, summary);
-    // Cuts fall only where a user message starts a turn, so a tool call is
-    // never separated from its result.
-    let turns: Vec<usize> = (1..live.len()).filter(|&i| live[i]["role"] == "user").collect();
+    // Cuts fall only where a real user message starts a turn, so a tool call
+    // is never separated from its result or from the prompt that triggered it.
+    let turns: Vec<usize> = (1..live.len()).filter(|&i| live[i]["role"] == "user" && !is_screen_message(&live[i])).collect();
     let keep = (window as f64 * KEEP) as usize;
     let cut = turns
         .iter()
@@ -229,6 +242,17 @@ mod tests {
     #[test]
     fn never_summarises_away_the_current_turn() {
         let history = [text("u0", "user", &"x".repeat(50_000))];
+        assert!(plan("s", &history, None, 1_000, 0).is_none());
+    }
+
+    #[test]
+    fn does_not_split_turns_on_internal_screen_captures() {
+        let screen = json!({
+            "id": "s1", "type": "message", "role": "user",
+            "metadata": {"screen": true},
+            "content": [{"type": "text", "text": "screen"}, {"type": "image", "image_url": "a.jpg", "screen": true}]
+        });
+        let history = [text("u0", "user", &"x".repeat(12_000)), screen, text("a0", "assistant", "done")];
         assert!(plan("s", &history, None, 1_000, 0).is_none());
     }
 }

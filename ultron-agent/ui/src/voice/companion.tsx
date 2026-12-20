@@ -3,15 +3,15 @@ import { Maximize2Icon, MicIcon, MicOffIcon, SquareIcon } from "lucide-react";
 import type { Approval } from "../api";
 import { toWindow } from "../desktop-window";
 import { cn } from "@/lib/utils";
-import { Orb } from "./orb";
-import type { OrbState } from "./orb-states";
+import { Face, type FaceState } from "./face";
+import { outlineOf, type Box } from "./window-shape";
 
 const pillButton =
   "grid size-5 cursor-pointer place-items-center rounded-full text-white/70 transition-colors hover:bg-white/15 hover:text-white";
 
 /**
- * Voice Mode as a small orb over other apps: the orb, a pill that says what
- * Ultron is doing, and a bubble with the words. Drag it by the orb.
+ * Voice Mode as a small face over other apps: the face, a pill that says what
+ * Ultron is doing, and a bubble with the words. Drag it by the face.
  */
 export function Companion({
   state,
@@ -27,7 +27,7 @@ export function Companion({
   onPress,
   onClose,
 }: {
-  state: OrbState;
+  state: FaceState;
   label: string;
   busy: boolean;
   microphone: "off" | "opening" | "on";
@@ -41,15 +41,6 @@ export function Companion({
   onPress: () => void;
   onClose: () => void;
 }) {
-  // The window is only as tall as what it shows, so it covers little.
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const element = box.current!;
-    const watch = new ResizeObserver(() => toWindow.height(element.offsetHeight));
-    watch.observe(element);
-    return () => watch.disconnect();
-  }, []);
-
   // The answer stays a while, then makes room for the app underneath.
   const [faded, setFaded] = useState(false);
   useEffect(() => {
@@ -59,23 +50,63 @@ export function Companion({
     return () => clearTimeout(timer);
   }, [busy, saying]);
 
+  const words = problem ?? (hearing || (faded ? "" : saying));
+  // Just the body, unless there is something to read beside it.
+  const width = approval || words ? 420 : task ? 300 : 224;
+
+  // The window is only as large as what it shows, and cut to the outline of the
+  // body and the words, so the app underneath can be seen and clicked around it.
+  const box = useRef<HTMLDivElement>(null);
+  const body = useRef<Box[] | undefined>(undefined);
+  const sent = useRef("");
+  const cut = () => {
+    const parts = [...box.current!.children].map((part, i): Box[] => {
+      if (i === 0 && body.current) return body.current;
+      const { left, top, width, height } = part.getBoundingClientRect();
+      // Room for its shadow.
+      return [[left - 8, top - 4, width + 16, height + 14]];
+    });
+    const boxes = parts.flat();
+    const key = boxes.map((b) => b.map(Math.round).join()).join();
+    if (key === sent.current) return;
+    sent.current = key;
+    toWindow.shape(boxes);
+  };
+  const outline = useRef<ReturnType<typeof outlineOf> | undefined>(undefined);
+  const onDrawn = (canvas: HTMLCanvasElement) => {
+    outline.current ??= outlineOf(canvas);
+    const seen = outline.current.look();
+    if (!seen) return;
+    body.current = seen;
+    cut();
+  };
+  useEffect(() => {
+    const element = box.current!;
+    const fit = () => {
+      toWindow.size(width, element.offsetHeight);
+      cut();
+    };
+    const watch = new ResizeObserver(fit);
+    watch.observe(element);
+    return () => watch.disconnect();
+  }, [width]);
+
+  const question = useRef<HTMLDivElement>(null);
   // A press turns into a drag once the pointer moves.
   const from = useRef<{ x: number; y: number } | undefined>(undefined);
-  const words = problem ?? (hearing || (faded ? "" : saying));
 
   return (
     <div ref={box} aria-label="Voice Mode" className="dark text-foreground flex w-full flex-col items-center px-3 pb-3 select-none">
       <button
         type="button"
-        data-orb
+        data-face
         aria-label={busy ? "Stop Ultron" : microphone === "on" ? "Turn the microphone off" : "Turn the microphone on"}
-        title="Click to stop or to turn the microphone on and off. Drag to move."
         onPointerDown={(e) => (from.current = { x: e.clientX, y: e.clientY })}
         onPointerMove={(e) => {
           const start = from.current;
           if (!start || Math.hypot(e.clientX - start.x, e.clientY - start.y) < 5) return;
           from.current = undefined;
-          toWindow.drag();
+          toWindow.drag(start.x, start.y);
         }}
         onPointerUp={() => {
           if (from.current) onPress();
@@ -83,10 +114,10 @@ export function Companion({
         }}
         className="cursor-grab outline-none active:cursor-grabbing"
       >
-        <Orb state={state} grains={26000} className="w-36" />
+        <Face state={state} heard={hearing} lookAt={approval ? question : undefined} onDrawn={onDrawn} className="w-44" />
       </button>
 
-      <div className="-mt-5 flex items-center gap-1 rounded-full border border-white/10 bg-black/80 py-1 pr-1.5 pl-3 text-xs text-white shadow-lg">
+      <div className="-mt-2 flex items-center gap-1 rounded-full border border-white/10 bg-black/80 py-1 pr-1.5 pl-3 text-xs text-white shadow-lg">
         <span role="status" className="max-w-56 truncate">
           {label}
           {task ? <span className="text-white/55"> · {task}</span> : null}
@@ -100,7 +131,7 @@ export function Companion({
       </div>
 
       {approval ? (
-        <div role="alert" className="mt-2 w-full rounded-2xl border border-white/10 bg-black/90 p-3 text-left text-[13px] text-white shadow-lg">
+        <div ref={question} role="alert" className="mt-2 w-full rounded-2xl border border-white/10 bg-black/90 p-3 text-left text-[13px] text-white shadow-lg">
           <p className="text-white/70">{approval.findings_summary}</p>
           <pre className="mt-1.5 max-h-24 overflow-auto font-mono text-xs whitespace-pre-wrap">{approval.exact_target}</pre>
           <div className="mt-2.5 flex gap-2">

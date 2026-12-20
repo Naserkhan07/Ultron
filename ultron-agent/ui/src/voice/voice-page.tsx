@@ -6,9 +6,8 @@ import type { Approval } from "../api";
 import { SPOKEN } from "../messages";
 import { microphoneProblem, openEars, type Ears } from "./ears";
 import { createMouth, spoken } from "./mouth";
-import { Orb } from "./orb";
+import { Face, type FaceState } from "./face";
 import { Companion } from "./companion";
-import type { OrbState } from "./orb-states";
 
 /** Saying just one of these stops Ultron, with no answer. */
 const STOP = /^(ok(ay)?[ ,]+)?(ultron[ ,]+)?(stop|wait|hold on|enough|quiet|shut up|ruko|bas|chup)( it)?([ ,]+(ultron|please))?[ .!]*$/i;
@@ -36,6 +35,9 @@ const joined = (before: string, text: string) => {
 const DOING: Record<string, string> = {
   open: "Opening",
   look: "Looking",
+  see: "Looking at the screen",
+  live: "Watching the screen",
+  watch: "Watching the screen",
   act: "Working",
   draw: "Drawing",
   browser: "On the web",
@@ -50,6 +52,9 @@ const DOING: Record<string, string> = {
   "consult agent": "Asking a specialist",
   "round table": "Asking other models",
 };
+
+/** The tools with which it looks or reads, and so does its face. */
+const LOOKING = new Set(["look", "see", "live", "watch", "browser axtree", "browser extract", "web fetch", "read file"]);
 
 const wordsOf = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
 
@@ -77,16 +82,19 @@ type Turn = { started: boolean; spoken: number; finished: boolean };
 export function VoicePage({
   approvals,
   answerApproval,
+  onReplaceTurn,
   onClose,
   onFloat,
   floating = false,
 }: {
   approvals: Approval[];
   answerApproval: (id: string, approved: boolean) => Promise<void>;
+  /** Rewinds the previous user turn when continuing it before a reply starts. */
+  onReplaceTurn?: () => Promise<void>;
   onClose: () => void;
-  /** Go on as a small orb over other apps. */
+  /** Go on as a small face over other apps. */
   onFloat?: (() => void) | undefined;
-  /** This is that small orb. */
+  /** This is that small face. */
   floating?: boolean;
 }) {
   const aui = useAui();
@@ -110,6 +118,8 @@ export function VoicePage({
   const collected = useRef("");
   const wait = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const sent = useRef({ text: "", at: 0 });
+  const replacing = useRef(false);
+  const permission = useRef<HTMLDivElement>(null);
 
   const collect = (text: string) => {
     collected.current = text;
@@ -175,6 +185,7 @@ export function VoicePage({
     if ((talking || Date.now() < said.current.until) && isEcho(text, said.current.text)) return setLive("");
     if (STOP.test(text)) {
       if (talking || turn) interrupt();
+      replacing.current = false;
       hold();
       collect("");
       return setLive("");
@@ -186,6 +197,7 @@ export function VoicePage({
       const early = Date.now() - sent.current.at < ADD_MS && !answer && !acted;
       if (!early || wordsOf(text).length < 2) return;
       const before = sent.current.text;
+      replacing.current = true;
       interrupt();
       collect(before);
     }
@@ -223,6 +235,7 @@ export function VoicePage({
 
   const deafen = useCallback(() => {
     hold();
+    replacing.current = false;
     ears.current?.close();
     ears.current = undefined;
     setMicrophone("off");
@@ -244,12 +257,20 @@ export function VoicePage({
   // Send what was said, once an answer that was broken off has really ended.
   useEffect(() => {
     if (!queued || isRunning) return;
+    const text = queued;
     setQueued(undefined);
-    sent.current = { text: queued, at: Date.now() };
-    said.current = { text: "", until: 0 };
-    setTurn({ started: false, spoken: 0, finished: false });
-    aui.thread.append({ role: "user", content: [{ type: "text", text: SPOKEN + queued }] });
-  }, [queued, isRunning, aui]);
+    const go = async () => {
+      if (replacing.current) {
+        replacing.current = false;
+        await onReplaceTurn?.().catch(() => {});
+      }
+      sent.current = { text, at: Date.now() };
+      said.current = { text: "", until: 0 };
+      setTurn({ started: false, spoken: 0, finished: false });
+      aui.thread.append({ role: "user", content: [{ type: "text", text: SPOKEN + text }] });
+    };
+    void go();
+  }, [queued, isRunning, aui, onReplaceTurn]);
 
   // Until the new answer begins, the messages are still those of the last one.
   const asking = messages.findLastIndex((m) => m.role === "user");
@@ -318,7 +339,7 @@ export function VoicePage({
         e.preventDefault();
         sendNow.current();
       }
-      else if (e.code === "Space" && !(e.target as HTMLElement).closest?.("button:not([data-orb]), a")) {
+      else if (e.code === "Space" && !(e.target as HTMLElement).closest?.("button:not([data-face]), a")) {
         e.preventDefault();
         if (!e.repeat) pressNow.current();
       }
@@ -332,15 +353,19 @@ export function VoicePage({
   const waiting = approvals.length > 0;
   const busy = Boolean(turn) || Boolean(queued);
 
-  const state: OrbState =
+  const state: FaceState =
     beat === "error" || beat === "wake"
       ? beat
-      : speaking
+      : waiting
+        ? "ask"
+        : speaking
         ? "speak"
         : busy
           ? toolName
-            ? "tool"
-            : "normal"
+            ? LOOKING.has(toolName)
+              ? "look"
+              : "tool"
+            : "think"
           : (beat ?? (microphone === "on" ? "listen" : "idle"));
   const label = waiting
     ? "Waiting for your permission"
@@ -382,7 +407,7 @@ export function VoicePage({
     );
 
   return (
-    // Always dark: the orb is made of light.
+    // Always dark: the face glows.
     <section
       aria-label="Voice Mode"
       className="dark text-foreground relative flex h-full flex-col items-center overflow-hidden bg-[radial-gradient(circle_at_50%_40%,#1d0d0d,#0c0b0b_55%,#080808)]"
@@ -400,14 +425,14 @@ export function VoicePage({
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center">
         <button
           type="button"
-          data-orb
+          data-face
           onClick={press}
           aria-label={busy || speaking ? "Stop Ultron" : microphone === "on" ? "Turn the microphone off" : "Turn the microphone on"}
           className="animate-in fade-in zoom-in-90 cursor-pointer rounded-full duration-500 outline-none focus-visible:ring-1 focus-visible:ring-white/20"
         >
-          <Orb state={state} className="w-[min(34rem,56vh,80vw)]" />
+          <Face state={state} heard={draft + live} lookAt={waiting ? permission : undefined} className="w-[min(26rem,46vh,80vw)]" />
         </button>
-        <p role="status" className="text-muted-foreground -mt-6 text-[13px] tracking-wide">
+        <p role="status" className="text-muted-foreground mt-2 text-[13px] tracking-wide">
           {label}
         </p>
       </div>
@@ -415,7 +440,7 @@ export function VoicePage({
       <div className="flex min-h-36 w-full max-w-2xl flex-col items-center justify-start gap-2 px-6 text-center">
         {waiting ? (
           approvals.slice(0, 1).map((a) => (
-            <div key={a.request_id} role="alert" className="border-foreground/15 bg-card w-full rounded-xl border p-4 text-left text-sm">
+            <div key={a.request_id} ref={permission} role="alert" className="border-foreground/15 bg-card w-full rounded-xl border p-4 text-left text-sm">
               <p className="font-medium">{a.tool_name.replaceAll("_", " ")}</p>
               <p className="text-muted-foreground mt-1">{a.findings_summary}</p>
               <pre className="mt-2 max-h-28 overflow-auto font-mono text-xs whitespace-pre-wrap">{a.exact_target}</pre>

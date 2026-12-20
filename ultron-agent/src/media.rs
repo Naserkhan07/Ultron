@@ -134,6 +134,9 @@ pub fn location(part: &Value) -> Option<&str> {
 /// What the model is told about an attachment.
 pub fn note(part: &Value) -> Option<String> {
     let path = location(part)?;
+    if part["screen"] == true {
+        return Some(format!("Screen capture, saved at {path}"));
+    }
     let name = part["filename"].as_str().unwrap_or("file");
     let mut note = format!("User uploaded a file \"{name}\", downloaded to {path}");
     if let Some(heard) = part["transcript"].as_str() {

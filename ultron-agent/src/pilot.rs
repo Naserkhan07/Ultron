@@ -27,6 +27,11 @@ const MAX_LOOK: usize = 9_000;
 /// Keys that mean the same whatever window is in front.
 const MEDIA: [&str; 6] = ["volumeup", "volumedown", "mute", "playpause", "nexttrack", "prevtrack"];
 
+fn is_global_key(keys: &str) -> bool {
+    let lower = keys.to_lowercase();
+    MEDIA.contains(&lower.as_str()) || lower == "win+d"
+}
+
 #[derive(Clone, Debug)]
 struct Element {
     handle: String,
@@ -37,8 +42,69 @@ struct Element {
 }
 
 impl Element {
+    /// Something to press, not to write in.
+    fn is_button(&self) -> bool {
+        matches!(self.role.as_str(), "button" | "menuitem" | "link" | "tab" | "checkbox" | "radiobutton")
+    }
+
+    /// Models also "type" on a calculator's keys. That is a press if the text
+    /// is what the key says; anything else would press the wrong key.
+    fn takes(&self, text: &str) -> Result<(), String> {
+        if called(&self.name, text) {
+            return Ok(());
+        }
+        Err(format!("this is the {}, not a field, so \"{text}\" was not entered; press the right button by its name, such as press \"Name\"", self.label()))
+    }
+
     fn label(&self) -> String {
         format!("{} \"{}\"", self.role, self.name)
+    }
+}
+
+/// What is on a key, and what Windows calls it.
+const SIGNS: [(&str, &str); 22] = [
+    ("0", "zero"), ("1", "one"), ("2", "two"), ("3", "three"), ("4", "four"), ("5", "five"), ("6", "six"), ("7", "seven"),
+    ("8", "eight"), ("9", "nine"), ("+", "plus"), ("-", "minus"), ("\u{2212}", "minus"), ("*", "multiply by"), ("x", "multiply by"),
+    ("\u{d7}", "multiply by"), ("/", "divide by"), ("\u{f7}", "divide by"), ("=", "equals"), ("%", "percent"), ("c", "clear"),
+    ("ce", "clear entry"),
+];
+
+/// Whether a control with this name is the one meant by `said`. Only the
+/// whole name counts: "Delete" must never press "Delete all".
+fn called(name: &str, said: &str) -> bool {
+    let plain = |text: &str| {
+        let text = text.trim().trim_end_matches(['.', '\u{2026}', ':']).to_lowercase();
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let (name, meant) = (plain(name), plain(said));
+    !meant.is_empty() && (name == meant || SIGNS.iter().any(|(sign, word)| *sign == meant && *word == name))
+}
+
+/// The number of the control meant by its name.
+fn find_named(elements: &[Element], number: Option<usize>, name: &str) -> Result<usize, String> {
+    let list = |found: &[usize]| found.iter().take(6).map(|n| format!("#{n} {}", elements[n - 1].label())).collect::<Vec<_>>().join(", ");
+    let all = |wanted: &dyn Fn(&Element) -> bool| -> Vec<usize> {
+        elements.iter().enumerate().filter(|(_, e)| wanted(e)).map(|(at, _)| at + 1).collect()
+    };
+    let mut found = all(&|e| called(&e.name, name));
+    if let Some(n) = number.filter(|n| found.contains(n)) {
+        return Ok(n);
+    }
+    // A label often has the same name as the button it belongs to.
+    if found.iter().any(|n| elements[n - 1].is_button()) {
+        found.retain(|n| elements[n - 1].is_button());
+    }
+    match found.as_slice() {
+        [one] => Ok(*one),
+        [] => {
+            let word = name.trim().to_lowercase();
+            let near = all(&|e| !word.is_empty() && e.name.to_lowercase().contains(&word));
+            Err(match near.is_empty() {
+                true => format!("nothing here is called \"{name}\"; use a name from the list below"),
+                false => format!("nothing is called exactly \"{name}\"; did you mean {}?", list(&near)),
+            })
+        }
+        several => Err(format!("{} controls are called \"{name}\": {}; give the number too, such as press #{} \"{name}\"", several.len(), list(several), several[0])),
     }
 }
 
@@ -91,7 +157,10 @@ pub fn definitions() -> Vec<Value> {
         tool(
             ACT,
             "Use the app you looked at. Give one or more command lines, run in order:\n\
-             press #N (click button, link, tab, menu item or box N)\n\
+             press \"Name\" (click the button, link, tab, menu item or box called exactly that, such as press \"Save\"; best, as \
+             numbers are easily mixed up)\n\
+             press #N (click control N, for one without a name)\n\
+             press #N \"Name\" (when several have the same name)\n\
              type #N \"text\" (put text in field N)\n\
              type \"text\" (type where the cursor is)\n\
              press enter, press ctrl+s, press alt+left (keys)\n\
@@ -109,6 +178,8 @@ pub fn definitions() -> Vec<Value> {
 #[derive(Debug, PartialEq)]
 enum Line {
     Press(usize),
+    /// By name, with a number if one was given. Becomes a `Press` before use.
+    Named(Option<usize>, String),
     TypeIn(usize, String),
     Type(String),
     Keys(String),
@@ -124,19 +195,33 @@ fn text_of(rest: &str) -> String {
     inner.replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\")
 }
 
+fn keys_of(text: &str) -> Option<String> {
+    let keys = text.trim_matches('"').replace(" + ", "+").replace(' ', "+");
+    winctl::parse_keys(&keys).is_ok().then_some(keys)
+}
+
 fn parse(line: &str) -> Result<Line, String> {
     let line = line.trim().trim_end_matches(';');
     let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
     let rest = rest.trim();
     let number = |text: &str| text.trim_start_matches('#').trim_end_matches([',', ':']).parse::<usize>().ok().filter(|n| *n > 0);
-    let bad = || format!("cannot read '{line}'; write lines like: press #3, type #4 \"text\", press ctrl+s, scroll down 5");
+    let bad = || format!("cannot read '{line}'; write lines like: press \"Save\", press #3, type #4 \"text\", press ctrl+s, scroll down 5");
     match verb.to_lowercase().as_str() {
         "press" | "click" | "focus" | "select" | "toggle" | "tap" => match number(rest) {
             Some(n) if rest.starts_with('#') || verb != "press" => Ok(Line::Press(n)),
-            _ => {
-                let keys = rest.trim_matches('"').replace(" + ", "+").replace(' ', "+");
-                winctl::parse_keys(&keys).map(|_| Line::Keys(keys)).map_err(|_| bad())
+            _ if rest.starts_with('#') => {
+                // Also as a line of the list is written: #32 button "Five".
+                let (first, more) = rest.split_once(char::is_whitespace).ok_or_else(bad)?;
+                let n = number(first).ok_or_else(bad)?;
+                let name = more.find('"').map_or(more, |at| &more[at..]);
+                Ok(Line::Named(Some(n), text_of(name)))
             }
+            _ => match keys_of(rest) {
+                // "press delete" is the key, press "Delete" the button.
+                Some(keys) if matches!(verb.to_lowercase().as_str(), "press" | "tap") && !rest.starts_with('"') => Ok(Line::Keys(keys)),
+                _ if text_of(rest).trim().is_empty() => Err(bad()),
+                _ => Ok(Line::Named(None, text_of(rest))),
+            },
         },
         "type" | "write" | "fill" => {
             let (first, more) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -199,6 +284,29 @@ fn read(node: &Value, depth: usize, find: &str, elements: &mut Vec<Element>, lin
     for child in node["children"].as_array().into_iter().flatten() {
         read(child, inner, find, elements, lines);
     }
+}
+
+fn within(window: &Window, (x, y): (i32, i32)) -> bool {
+    let [left, top, width, height] = window.bounds;
+    let (x, y) = (f64::from(x), f64::from(y));
+    x > left && x < left + width && y > top && y < top + height
+}
+
+/// The command lines of a call. Some models send the list as text.
+fn lines_of(commands: &Value) -> Vec<String> {
+    let parts: Vec<&str> = match commands {
+        Value::Array(list) => list.iter().filter_map(Value::as_str).collect(),
+        Value::String(text) => vec![text],
+        _ => Vec::new(),
+    };
+    parts
+        .into_iter()
+        .flat_map(|part| match serde_json::from_str::<Vec<String>>(part.trim()) {
+            Ok(list) => list,
+            Err(_) => part.lines().map(String::from).collect(),
+        })
+        .filter(|line| !line.trim().is_empty())
+        .collect()
 }
 
 fn place(window: &Window) -> Place {
@@ -343,12 +451,45 @@ impl Pilot {
     /// Shows with the pointer what is about to be used, if it is in view.
     async fn point(&self, desktop: &Desktop, window: &Window, element: &Element) {
         let Some((x, y)) = element.middle else { return };
-        let [left, top, width, height] = window.bounds;
-        let inside = f64::from(x) > left && f64::from(x) < left + width && f64::from(y) > top && f64::from(y) < top + height;
         let in_front = desktop.windows().await.is_ok_and(|all| all.iter().any(|w| w.front && w.id == window.id));
-        if inside && in_front {
+        if within(window, (x, y)) && in_front {
             winctl::glide(x, y).await;
         }
+    }
+
+    /// Clicks a control with the real mouse, moved there smoothly. The window
+    /// is brought to the front first: while the user talks to Ultron, Ultron's
+    /// own window is there. A control out of view is left to Windows.
+    /// A bump of the mouse only delays the click until the mouse rests.
+    async fn press(&self, desktop: &Desktop, window: &Window, element: &Element) -> Result<(), String> {
+        for _ in 0..2 {
+            match self.press_once(desktop, window, element).await {
+                Err(why) if why == winctl::HAND_ON_MOUSE && !crate::takeover::stopped() => {}
+                done => return done,
+            }
+            winctl::mouse_rests().await;
+            // Someone who went to another window is working there.
+            self.may_type(desktop, window).await?;
+        }
+        self.press_once(desktop, window, element).await.map_err(|why| match why == winctl::HAND_ON_MOUSE {
+            true => "the user is using the mouse. Do not try again now; tell them what is left and go on when they ask".into(),
+            false => why,
+        })
+    }
+
+    async fn press_once(&self, desktop: &Desktop, window: &Window, element: &Element) -> Result<(), String> {
+        winctl::raise(&window.id).await?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let windows = desktop.windows().await?;
+        let now = windows.iter().find(|w| w.id == window.id).ok_or("that window is closed now")?;
+        // Moved or restored since the look: the point is on something else now.
+        if now.bounds.iter().zip(window.bounds).any(|(a, b)| (a - b).abs() >= 3.0) {
+            return Err("the window has moved since you looked; use the new numbers below".into());
+        }
+        if let Some((x, y)) = element.middle.filter(|at| within(window, *at)) {
+            return winctl::click(x, y).await;
+        }
+        desktop.press(&element.handle).await.map_err(|why| format!("{} is out of view or cannot be clicked now ({why}); scroll to it or look again", element.label()))
     }
 
     fn element(&self, n: usize) -> Result<Element, String> {
@@ -356,15 +497,30 @@ impl Pilot {
         screen.elements.get(n - 1).cloned().ok_or_else(|| format!("there is no #{n}; look again for the current numbers"))
     }
 
+    /// Finds the control a line names. Done before the line is judged, so a
+    /// button is judged by what it really says.
+    fn resolve(&self, line: Line) -> Result<Line, String> {
+        let Line::Named(number, name) = line else { return Ok(line) };
+        match find_named(&self.screen.lock().unwrap().elements, number, &name) {
+            Ok(n) => Ok(Line::Press(n)),
+            // press "ctrl+s": quoted, but keys after all.
+            Err(why) => keys_of(&name).filter(|_| number.is_none()).map(Line::Keys).ok_or(why),
+        }
+    }
+
     fn verdict(&self, line: &Line, here: &Place) -> Result<(Verdict, String), String> {
         let field = self.screen.lock().unwrap().field.clone();
         Ok(match line {
+            Line::Named(_, name) => return Err(format!("\"{name}\" has not been looked up")),
             Line::Press(n) => {
                 let element = self.element(*n)?;
                 (gate::press(&element.name), format!("press {}", element.label()))
             }
             Line::TypeIn(n, text) => {
                 let element = self.element(*n)?;
+                if element.is_button() {
+                    return Ok((gate::press(&element.name), format!("press {}", element.label())));
+                }
                 let verdict = if element.secret { gate::write(here, "password", text) } else { gate::write(here, &element.name, text) };
                 (verdict, format!("type into {}: {text}", element.label()))
             }
@@ -377,21 +533,24 @@ impl Pilot {
 
     async fn run_line(&self, desktop: &Desktop, line: &Line, window: &Window) -> Result<(), String> {
         match line {
+            Line::Named(_, name) => Err(format!("\"{name}\" has not been looked up")),
             Line::Press(n) => {
                 let element = self.element(*n)?;
-                self.point(desktop, window, &element).await;
-                desktop.press(&element.handle).await
+                self.press(desktop, window, &element).await
             }
             Line::TypeIn(n, text) => {
                 let element = self.element(*n)?;
+                if element.is_button() {
+                    element.takes(text)?;
+                    return self.press(desktop, window, &element).await;
+                }
                 self.point(desktop, window, &element).await;
                 self.screen.lock().unwrap().field = element.name.clone();
                 let Err(why) = desktop.fill(&element.handle, text).await else { return Ok(()) };
                 // Not a field Windows can fill, such as a display or a canvas:
                 // click it and use the keyboard.
                 self.may_type(desktop, window).await?;
-                desktop.press(&element.handle).await.map_err(|_| why)?;
-                winctl::raise(&window.id).await?;
+                self.press(desktop, window, &element).await.map_err(|_| why)?;
                 winctl::run(&json!({"action": "type_text", "text": text})).await.map(|_| ())
             }
             Line::Type(text) => {
@@ -399,7 +558,7 @@ impl Pilot {
                 winctl::run(&json!({"action": "type_text", "text": text})).await.map(|_| ())
             }
             Line::Keys(keys) => {
-                if !MEDIA.contains(&keys.to_lowercase().as_str()) {
+                if !is_global_key(keys) && !window.id.is_empty() {
                     winctl::raise(&window.id).await?;
                 }
                 winctl::run(&json!({"action": "press_keys", "keys": keys})).await.map(|_| ())
@@ -439,7 +598,10 @@ impl Pilot {
         let mut done: Vec<String> = Vec::new();
         for text in commands.iter().take(MAX_LINES) {
             let result = async {
-                let line = parse(text)?;
+                if crate::takeover::stopped() {
+                    return Err(crate::takeover::STOPPED.to_string());
+                }
+                let line = self.resolve(parse(text)?)?;
                 let (verdict, shown) = self.verdict(&line, &here)?;
                 if app.approvals.refused(session) && matches!(&line, Line::Keys(keys) if gate::presses_focus(keys)) {
                     return Err("the user said no; stop and tell them what was left undone".into());
@@ -454,7 +616,7 @@ impl Pilot {
                     }
                     Verdict::Allow => {}
                 }
-                let media = matches!(&line, Line::Keys(keys) if MEDIA.contains(&keys.to_lowercase().as_str()));
+                let media = matches!(&line, Line::Keys(keys) if is_global_key(keys));
                 if matches!(line, Line::Type(_) | Line::Keys(_) | Line::Scroll(_)) && !media {
                     self.may_type(&app.desktop, &window).await?;
                 }
@@ -489,12 +651,7 @@ impl Pilot {
         match tool {
             LOOK => self.look(&app.desktop, &text("app"), &text("find")).await,
             ACT => {
-                let commands: Vec<String> = match &args["commands"] {
-                    Value::Array(list) => list.iter().filter_map(|c| c.as_str().map(String::from)).collect(),
-                    Value::String(lines) => lines.lines().filter(|l| !l.trim().is_empty()).map(String::from).collect(),
-                    _ => Vec::new(),
-                };
-                self.act(app, session, &commands).await
+                self.act(app, session, &lines_of(&args["commands"])).await
             }
             _ => {
                 let what = text("what");
@@ -552,7 +709,7 @@ impl Pilot {
                 let _hands = self.hands.lock().await;
                 let step = parse(&line).ok()?;
                 let windows = desktop.windows().await.ok()?;
-                let media = matches!(&step, Line::Keys(k) if MEDIA.contains(&k.as_str()) || k == "win+d");
+                let media = matches!(&step, Line::Keys(k) if is_global_key(k));
                 let window = match self.current(&windows) {
                     Some(window) => window,
                     None if media => Window::default(),
@@ -574,6 +731,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn never_presses_a_key_that_says_something_else() {
+        let key = |name: &str| Element { handle: String::new(), role: "button".into(), name: name.into(), secret: false, middle: None };
+        assert!(key("Seven").takes("7").is_ok() && key("OK").takes("ok").is_ok());
+        assert!(key("Five").takes("7").unwrap_err().contains("button \"Five\""));
+        assert!(key("Send").takes("hello").is_err() && key("Clear").takes("12").is_err());
+    }
+
+    #[test]
+    fn finds_controls_by_name() {
+        let e = |role: &str, name: &str| Element { handle: String::new(), role: role.into(), name: name.into(), secret: false, middle: None };
+        let all = [e("button", "Five"), e("button", "Multiply by"), e("button", "Delete all"), e("text", "Save"), e("button", "Save..."),
+            e("button", "Open"), e("button", "Open"), e("button", "Enter")];
+        let find = |n, name: &str| find_named(&all, n, name);
+        for (name, at) in [("five", 1), ("5", 1), ("\u{d7}", 2), ("Save", 5), ("delete all", 3)] {
+            assert_eq!(find(None, name), Ok(at), "{name}");
+        }
+        assert!(find(None, "Delete").unwrap_err().contains("#3 button \"Delete all\""), "only suggested, never pressed");
+        assert!(find(None, "Open").unwrap_err().contains("#6"));
+        assert_eq!(find(Some(7), "Open"), Ok(7));
+        assert_eq!(find(Some(4), "Save"), Ok(4));
+        assert_eq!(find(Some(2), "Five"), Ok(1), "the name counts, not a wrong number");
+        assert!(find(Some(1), "Seven").is_err() && find(None, "").is_err());
+
+        let pilot = Pilot::default();
+        pilot.screen.lock().unwrap().elements = all.to_vec();
+        let resolve = |line: &str| pilot.resolve(parse(line).unwrap());
+        assert_eq!(resolve("press \"Enter\""), Ok(Line::Press(8)));
+        assert_eq!(resolve("press enter"), Ok(Line::Keys("enter".into())));
+        assert_eq!(resolve("press \"ctrl+s\""), Ok(Line::Keys("ctrl+s".into())));
+        // The question to the user goes by the real button.
+        let risky = resolve("press \"Delete all\"").unwrap();
+        assert!(matches!(pilot.verdict(&risky, &Place::default()), Ok((Verdict::Ask(_), _))));
+    }
+
+    #[test]
+    fn reads_command_lists_however_they_are_sent() {
+        let wanted = ["type #17 \"C\"", "press #2"];
+        for sent in [json!(wanted), json!("type #17 \"C\"\npress #2"), json!(json!(wanted).to_string()), json!([json!(wanted).to_string()])] {
+            assert_eq!(lines_of(&sent), wanted, "{sent}");
+        }
+        assert!(lines_of(&json!(null)).is_empty());
+    }
+
+    #[test]
     fn reads_command_lines() {
         for (line, want) in [
             ("press #3", Line::Press(3)),
@@ -584,6 +785,11 @@ mod tests {
             ("press ctrl+s", Line::Keys("ctrl+s".into())),
             ("press enter", Line::Keys("enter".into())),
             ("press 5", Line::Keys("5".into())),
+            ("press \"Save as\"", Line::Named(None, "Save as".into())),
+            ("press \"5\"", Line::Named(None, "5".into())),
+            ("click Send money", Line::Named(None, "Send money".into())),
+            ("press #32 \"Five\"", Line::Named(Some(32), "Five".into())),
+            ("press #32 button \"Five\"", Line::Named(Some(32), "Five".into())),
             ("scroll up 3", Line::Scroll(-3)),
             ("scroll down", Line::Scroll(5)),
             ("window maximize", Line::Window("maximize".into())),
@@ -591,7 +797,7 @@ mod tests {
         ] {
             assert_eq!(parse(line), Ok(want), "{line}");
         }
-        for bad in ["", "press the button", "type #4", "press #0", "explode", "scroll sideways", "window explode"] {
+        for bad in ["", "press", "press \"\"", "press #x", "type #4", "press #0", "explode", "scroll sideways", "window explode"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
     }
@@ -613,6 +819,7 @@ mod tests {
         pilot.screen.lock().unwrap().elements = elements;
         let here = Place { app: "chrome.exe".into(), title: "Bank".into() };
         assert!(matches!(pilot.verdict(&Line::Press(1), &here), Ok((Verdict::Ask(_), _))));
+        assert!(matches!(pilot.verdict(&Line::TypeIn(1, "x".into()), &here), Ok((Verdict::Ask(_), _))), "typing on a button presses it");
         assert!(matches!(pilot.verdict(&Line::TypeIn(2, "x".into()), &here), Ok((Verdict::Refuse(_), _))));
         assert!(matches!(pilot.verdict(&Line::TypeIn(3, "x".into()), &here), Ok((Verdict::Allow, _))));
         assert!(pilot.verdict(&Line::Press(9), &here).is_err());

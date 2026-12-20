@@ -32,6 +32,9 @@ mod thinking;
 mod lineup;
 mod toolbox;
 mod tools;
+mod takeover;
+mod vision;
+mod screencheck;
 mod web;
 mod winctl;
 mod wire;
@@ -91,6 +94,7 @@ pub struct App {
     pub desktop: desktop::Desktop,
     pub browser: browser::Browser,
     pub pilot: pilot::Pilot,
+    pub vision: vision::Vision,
     pub board: draw::Board,
     pub toolbox: toolbox::Toolbox,
     pub thinking: thinking::Thinking,
@@ -138,6 +142,9 @@ impl App {
         }
         parts.extend(self.skills.prompt());
         parts.push(agents::prompt());
+        if self.desktop.available() && self.toolbox.is_on(pilot::ACT) {
+            parts.push(USES_THE_PC.into());
+        }
         parts.push(format!(
             "Your working folder is {}. The operating system is {}. When the user states a lasting preference or \
              fact, save it with remember; search older notes with memory_search.",
@@ -148,8 +155,16 @@ impl App {
     }
 }
 
+/// Without this, models claim that they have no mouse or no permission.
+const USES_THE_PC: &str = "You can see and use this PC yourself. open starts apps and sites, look reads a window and numbers its \
+    controls, act clicks them with the user's real mouse and types, see takes a picture of the screen, and live keeps watching while \
+    you work. So when the user asks you to click, type or look at something, do it. Never say that you have no mouse, no tool or no \
+    permission for the screen: the app itself asks the user when a yes is needed. If a step fails, look again and try once more, \
+    then give the reason the tool gave. The one window you cannot operate is Ultron's own.";
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    takeover::start();
     let args = Args::parse();
     let home = dirs::home_dir().context("no home folder")?;
     let data_dir = args.data_dir.unwrap_or_else(|| home.join(".ultron"));
@@ -202,6 +217,7 @@ async fn main() -> anyhow::Result<()> {
         speech: Arc::new(speech::Speech::new(args.speech_dir)),
         media: media::Media { dir: data_dir.join("media") },
         desktop: desktop::Desktop::new(args.desktop_exe),
+        vision: vision::Vision::new(),
         mcp: mcp::Mcp::new(&agent_dir, &data_dir),
         cron: cron::Cron::open(&agent_dir, &data_dir).context("cannot read saved tasks")?,
         skills: skills::Skills::new(agent_dir.clone(), workspace.clone(), &data_dir),

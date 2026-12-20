@@ -20,7 +20,7 @@ function useWindowEvent(name: string, action: (event: Event) => void) {
 
 export function App() {
   const ultron = useUltron();
-  const { runtime, online, approvals, answerApproval, chatId, openChat } = ultron;
+  const { runtime, online, approvals, answerApproval, chatId, openChat, rewindLastUser } = ultron;
 
   useWindowEvent("ultron:toggle", () => (isCompanion ? toWindow.restore(chatId) : canFloat && toWindow.float(chatId)));
   // The companion is closed: go on here with the chat it had.
@@ -41,10 +41,10 @@ export function App() {
     </AssistantRuntimeProvider>
   );
   if (isCompanion)
-    return provide(<VoicePage floating approvals={approvals} answerApproval={answerApproval} onClose={() => toWindow.restore(chatId)} />);
+    return provide(<VoicePage floating approvals={approvals} answerApproval={answerApproval} onReplaceTurn={rewindLastUser} onClose={() => toWindow.restore(chatId)} />);
   return provide(
     <div className="h-dvh overflow-hidden">
-      <Shell online={online} approvals={approvals} answerApproval={answerApproval} chatId={chatId} />
+      <Shell online={online} approvals={approvals} answerApproval={answerApproval} onReplaceTurn={rewindLastUser} chatId={chatId} />
     </div>,
   );
 }

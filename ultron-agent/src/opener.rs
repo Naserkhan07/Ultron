@@ -116,7 +116,8 @@ fn pick<'a>(apps: &'a [(String, String)], wanted: &str) -> Option<&'a (String, S
         return None;
     }
     let words: Vec<&str> = wanted.split(' ').collect();
-    let near = wanted.len() / 5;
+    // Not for short words: "paint" is one letter from "print".
+    let near = wanted.len() / 6;
     apps.iter()
         .filter_map(|app| {
             let name = plain(&app.0);
@@ -287,7 +288,7 @@ mod tests {
         [
             "Microsoft Teams", "Google Chrome", "Word", "WordPad", "Notepad", "Notepad++", "Uninstall Zoom", "Zoom Workplace",
             "Calculator", "Visual Studio Code", "Visual Studio Installer", "Settings", "WSL Settings", "File Explorer",
-            "Outlook (classic)",
+            "Outlook (classic)", "Print Management",
         ]
         .iter()
         .map(|n| (n.to_string(), format!("id-{n}")))
@@ -305,7 +306,7 @@ mod tests {
         ] {
             assert_eq!(pick(&apps, said).map(|a| a.0.as_str()), Some(name), "{said}");
         }
-        for nothing in ["gmail", "banana", "", "the discussion"] {
+        for nothing in ["gmail", "banana", "paint", "", "the discussion"] {
             assert_eq!(pick(&apps, nothing), None, "{nothing}");
         }
     }

@@ -66,7 +66,7 @@ pub fn prompt() -> String {
          permission in text.\n\
          How to work:\n\
          1. Apps: open brings up any app, folder or document by name. look shows the text and the \
-         numbered controls of a window. act uses them: press #N, type #N \"text\", press ctrl+s.\n\
+         numbered controls of a window. act uses them: press \"Name\" (the button's exact name; press #N if it has none), type #N \"text\", press ctrl+s.\n\
          2. Websites: to do something on a site (search it, click, fill in, read), use the browser tool \
          and its #ids. Only when the user just wants a site opened or to see it in their own browser, \
          use open. For a plain question, web_search is enough.\n\

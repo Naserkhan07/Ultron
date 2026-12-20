@@ -34,12 +34,14 @@ export function Shell({
   online,
   approvals,
   answerApproval,
+  onReplaceTurn,
   chatId,
 }: {
   online: boolean;
   chatId: string | undefined;
   approvals: Approval[];
   answerApproval: (id: string, approved: boolean) => Promise<void>;
+  onReplaceTurn?: () => Promise<void>;
 }): ReactNode {
   const rootRef = useRef<HTMLDivElement>(null);
   const [voice, setVoice] = useState(false);
@@ -284,7 +286,7 @@ export function Shell({
                   }
                 : undefined
             }
-            approvals={approvals} answerApproval={answerApproval} onClose={() => setVoice(false)} />
+            approvals={approvals} answerApproval={answerApproval} onReplaceTurn={onReplaceTurn} onClose={() => setVoice(false)} />
         ) : (
           <Thread />
         )}
