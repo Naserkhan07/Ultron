@@ -8,7 +8,7 @@ import {
   type ThreadMessage,
 } from "@assistant-ui/react";
 import { api, type Approval, type Chat, type Item } from "./api";
-import { QUOTED, SPOKEN, toThread } from "./messages";
+import { isScreenCapture, QUOTED, SPOKEN, toThread } from "./messages";
 import { dictation, speech } from "./speech";
 
 /** Uploaded files: the attachment's id to the part the agent expects. */
@@ -187,7 +187,7 @@ export function useUltron() {
             const id = event.metadata?.initial_user_message_id;
             if (id)
               draw((old) => {
-                const at = old.findLastIndex((i) => i.role === "user");
+                const at = old.findLastIndex((i) => i.role === "user" && !isScreenCapture(i));
                 return at >= 0 && old[at]!.id.startsWith("local-") ? old.with(at, { ...old[at]!, id }) : old;
               });
           }
@@ -195,7 +195,13 @@ export function useUltron() {
         }
       } catch (error) {
         if (control.signal.aborted) return;
-        failed = error instanceof Error ? error.message : String(error);
+        // The browser's own words for a lost connection say nothing useful.
+        failed =
+          error instanceof TypeError
+            ? "Ultron stopped in the middle of this and is starting again. Wait a few seconds, then send your message once more."
+            : error instanceof Error
+              ? error.message
+              : String(error);
       }
       if (control.signal.aborted) return;
       if (answer && !failed && !("reconnect" in body)) {
@@ -282,6 +288,17 @@ export function useUltron() {
     [chatId, items],
   );
 
+  /** Forget the last user message and any partial reply so Voice Mode can extend it. */
+  const rewindLastUser = useCallback(async () => {
+    const at = items.findLastIndex((i) => i.role === "user" && !isScreenCapture(i));
+    if (!chatId || at < 0) return;
+    const target = items[at]!;
+    if (!target.id.startsWith("local-")) await api(`/chats/${chatId}/rewind`, "POST", { message_id: target.id });
+    setItems((old) => {
+      const idx = old.findLastIndex((i) => i.id === target.id);
+      return idx >= 0 ? old.slice(0, idx) : old;
+    });
+  }, [chatId, items]);
   const read = (message: AppendMessage) => ({
     text: withQuote(message),
     parts: (message.attachments ?? []).map((a) => uploads.get(a.id)).filter(Boolean),
@@ -372,5 +389,5 @@ export function useUltron() {
   /** Open a chat by its id, also one another window has just made. */
   const openChat = useCallback((id: string) => void refresh().then(() => open(id)), [refresh, open]);
 
-  return { runtime, online, approvals, answerApproval, chatId, openChat };
+  return { runtime, online, approvals, answerApproval, chatId, openChat, rewindLastUser };
 }

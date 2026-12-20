@@ -11,7 +11,7 @@ import type { ReactNode } from "react";
 import { SelectionToolbar } from "@/components/assistant-ui/elements/quote.aui";
 import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
-import { DictationOrb } from "../voice/dictation-orb";
+import { DictationFace } from "../voice/dictation-face";
 import { Composer, EditComposer } from "./composer";
 import { Greeting } from "./greeting";
 import { AssistantMessage, UserMessage } from "./messages";
@@ -45,7 +45,7 @@ export function Thread(): ReactNode {
         )}
       >
         <AuiIf condition={isNewChatView}>
-          {dictating ? <DictationOrb over={false} /> : <Greeting />}
+          {dictating ? <DictationFace over={false} /> : <Greeting />}
         </AuiIf>
         <AuiIf condition={isHistoryLoadingView}>
           <div
@@ -100,7 +100,7 @@ export function Thread(): ReactNode {
           </AuiIf>
         </ThreadPrimitive.ViewportFooter>
       </ThreadPrimitive.Viewport>
-      {isEmpty ? null : <DictationOrb over />}
+      {isEmpty ? null : <DictationFace over />}
       <SelectionToolbar className="border-foreground/10 rounded-control" />
     </ThreadPrimitive.Root>
   );

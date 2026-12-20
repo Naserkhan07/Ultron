@@ -17,8 +17,22 @@ pub async fn raise(id: &str) -> Result<(), String> {
 
 /// Moves the pointer to a control, so the user sees what is about to be used.
 /// Only for show: a hand on the mouse wins at once.
-pub async fn glide(x: i32, y: i32) {
-    let _ = tokio::task::spawn_blocking(move || native::glide(x, y)).await;
+/// False if the user took the mouse on the way.
+pub async fn glide(x: i32, y: i32) -> bool {
+    tokio::task::spawn_blocking(move || native::glide(x, y)).await.unwrap_or(false)
+}
+
+pub const HAND_ON_MOUSE: &str = "the user moved the mouse, so the click was not made";
+
+/// Waits until nobody has moved the mouse for a moment, at most six seconds.
+pub async fn mouse_rests() {
+    let _ = tokio::task::spawn_blocking(native::mouse_rests).await;
+}
+
+/// Moves the real mouse there smoothly and clicks, as a hand would. A hand on
+/// the mouse wins: then nothing is clicked.
+pub async fn click(x: i32, y: i32) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || native::click(x, y)).await.map_err(|e| e.to_string())?
 }
 
 /// Whether the pen changes direction clearly at `b`.
@@ -127,22 +141,24 @@ mod native {
         Err("Windows did not let the window come to the front".into())
     }
 
-    pub fn glide(x: i32, y: i32) {
-        const STEPS: i32 = 22;
+    pub fn glide(x: i32, y: i32) -> bool {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let mut from = POINT::default();
             if GetCursorPos(&mut from).is_err() {
-                return;
+                return false;
             }
             let mut last = from;
-            for step in 1..=STEPS {
+            // A long way takes more steps, so the speed looks like a hand's.
+            let distance = f64::from(x - from.x).hypot(f64::from(y - from.y));
+            let steps = ((distance / 35.0) as i32).clamp(10, 36);
+            for step in 1..=steps {
                 let mut now = POINT::default();
-                if GetCursorPos(&mut now).is_err() || (now.x - last.x).abs() > 4 || (now.y - last.y).abs() > 4 {
-                    return; // The user moved it.
+                if crate::takeover::stopped() || GetCursorPos(&mut now).is_err() || (now.x - last.x).abs() > 4 || (now.y - last.y).abs() > 4 {
+                    return false; // The user moved it, or pressed Escape twice.
                 }
                 // Slow at both ends, like a hand.
-                let t = f64::from(step) / f64::from(STEPS);
+                let t = f64::from(step) / f64::from(steps);
                 let eased = t * t * (3.0 - 2.0 * t);
                 last = POINT {
                     x: from.x + (f64::from(x - from.x) * eased) as i32,
@@ -151,7 +167,40 @@ mod native {
                 let _ = SetCursorPos(last.x, last.y);
                 std::thread::sleep(std::time::Duration::from_millis(12));
             }
+            let _ = SetCursorPos(x, y);
         }
+        true
+    }
+
+    pub fn mouse_rests() {
+        let (mut last, mut quiet) = ((i32::MIN, 0), 0);
+        for _ in 0..60 {
+            let mut now = POINT::default();
+            let known = unsafe { GetCursorPos(&mut now) }.is_ok();
+            quiet = if known && (now.x, now.y) == last { quiet + 1 } else { 0 };
+            if quiet >= 7 || crate::takeover::stopped() {
+                return;
+            }
+            last = (now.x, now.y);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    pub fn click(x: i32, y: i32) -> Result<(), String> {
+        if !glide(x, y) {
+            return Err(if crate::takeover::stopped() {
+                crate::takeover::STOPPED.into()
+            } else {
+                super::HAND_ON_MOUSE.into()
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        if crate::takeover::stopped() {
+            return Err(crate::takeover::STOPPED.into());
+        }
+        send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
+        std::thread::sleep(std::time::Duration::from_millis(45));
+        send(&[mouse(MOUSEEVENTF_LEFTUP, 0)])
     }
 
     pub fn draw(id: &str, strokes: &[Vec<(i32, i32)>]) -> Result<(), String> {
@@ -160,8 +209,17 @@ mod native {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
         let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        // Show the pen coming to the page, then draw.
+        if let Some(&(x, y)) = strokes.iter().find_map(|s| s.first())
+            && !glide(x, y)
+        {
+            return Err("the user moved the mouse, so the drawing was not started".into());
+        }
         for stroke in strokes {
             let Some(&first) = stroke.first() else { continue };
+            if crate::takeover::stopped() {
+                return Err("the user pressed Escape twice, so the drawing was stopped".into());
+            }
             if unsafe { GetForegroundWindow() } != hwnd {
                 return Err("the user turned to another window, so the drawing was stopped".into());
             }
@@ -178,7 +236,7 @@ mod native {
                     let mut now = POINT::default();
                     let known = unsafe { GetCursorPos(&mut now) }.is_ok();
                     let from = (last.0 + (next.0 - last.0) * (step - 1) / steps, last.1 + (next.1 - last.1) * (step - 1) / steps);
-                    if known && ((now.x - from.0).abs() > 30 || (now.y - from.1).abs() > 30) {
+                    if crate::takeover::stopped() || known && ((now.x - from.0).abs() > 30 || (now.y - from.1).abs() > 30) {
                         stopped = true;
                         break 'stroke;
                     }
@@ -286,7 +344,13 @@ mod native {
 
 #[cfg(not(windows))]
 mod native {
-    pub fn glide(_: i32, _: i32) {}
+    pub fn glide(_: i32, _: i32) -> bool {
+        false
+    }
+    pub fn mouse_rests() {}
+    pub fn click(_: i32, _: i32) -> Result<(), String> {
+        Err("this tool works on Windows only".into())
+    }
     pub fn draw(_: &str, _: &[Vec<(i32, i32)>]) -> Result<(), String> {
         Err("this tool works on Windows only".into())
     }
@@ -323,5 +387,19 @@ mod tests {
     #[tokio::test]
     async fn knows_when_a_window_is_gone() {
         assert!(raise("w-1").await.is_err() && window("nonsense", "close").await.is_err());
+    }
+
+    /// Moves the real mouse: `cargo test --release live_glide -- --ignored --nocapture`.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore]
+    async fn live_glide() {
+        use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
+        let started = std::time::Instant::now();
+        assert!(glide(600, 400).await);
+        let mut at = POINT::default();
+        unsafe { GetCursorPos(&mut at).unwrap() };
+        println!("arrived at ({}, {}) after {:?}", at.x, at.y, started.elapsed());
+        assert_eq!((at.x, at.y), (600, 400));
     }
 }

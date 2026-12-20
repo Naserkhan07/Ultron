@@ -19,16 +19,19 @@ Open **Voice Mode** from the sidebar or with `Alt+Shift+V`, and just talk.
 | Send at once | Press `Enter`. |
 | Add something | Keep talking. If Ultron has only just started thinking, it joins both parts into one question. |
 | Interrupt | Say "stop", talk over it, or press `Space`. |
-| Turn the microphone on or off | Press `Space` or click the orb. |
+| Turn the microphone on or off | Press `Space` or click the face. |
 | Leave | Press `Esc`. |
 
-### The floating orb
+
+Ultron is another character every 5 seconds. It holds a hand to its ear while it listens, and has its own moves for thinking, speaking, working, looking at the screen and waiting.
+
+### The floating face
 
 Press `Ctrl+Shift+Space` in any app, or click the sound wave button at the top right of the Ultron window. The big window goes
-away and a small orb stays on top of your other apps, with a line that says what Ultron is doing.
+away and a small face stays on top of your other apps, with a line that says what Ultron is doing.
 
-- Talk as in Voice Mode. Click the orb to stop Ultron or to turn the microphone on and off.
-- Drag the orb to move it. **Allow** and **Deny** appear under it when Ultron needs a yes.
+- Talk as in Voice Mode. Click the face to stop Ultron or to turn the microphone on and off.
+- Only its body and its words take up room: you can see and click your app right beside it. Drag the face to move it. **Allow** and **Deny** appear under it when Ultron needs a yes.
 - Press `Ctrl+Shift+Space` again, or the arrows beside the status, to go back with the same chat.
 - The pointer moves to what Ultron is about to press. Move the mouse and it lets go.
 
@@ -60,7 +63,7 @@ your model when you pause.
 | `Alt+Shift+X` | Archive or restore |
 | `Alt+Shift+H` | Show or hide the sidebar |
 | `Alt+Shift+V` | Voice Mode |
-| `Ctrl+Shift+Space` | Floating orb, from any app |
+| `Ctrl+Shift+Space` | Floating face, from any app |
 | `Alt+Shift+C` | Go to the message box |
 
 ## Things to try

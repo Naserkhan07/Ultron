@@ -2,7 +2,7 @@
 //!
 //! Closing the window stops the agent. Arguments are passed on to the agent.
 //!
-//! The companion is a second, small window: the orb floating over other apps
+//! The companion is a second, small window: the face floating over other apps
 //! while the user talks. The page asks for it and closes it with short
 //! messages (`Ask`); Ctrl+Shift+Space does the same from anywhere.
 
@@ -12,19 +12,26 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tao::dpi::{LogicalPosition, LogicalSize};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
-use tao::platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows};
+use tao::platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows};
 use tao::window::{Window, WindowBuilder};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_SPACE};
-use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, RegisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_LBUTTON, VK_RBUTTON, VK_SPACE,
+};
+use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE};
+use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetTopWindow, GetWindow, GetWindowLongW, GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetForegroundWindow, GWL_EXSTYLE, GW_HWNDNEXT, MSG, WM_HOTKEY, WS_EX_TOOLWINDOW,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowLongW, SetWindowPos,
+    GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, MSG, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    STYLESTRUCT, WM_HOTKEY, WM_NCACTIVATE, WM_NCPAINT, WM_STYLECHANGING, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
@@ -44,13 +51,16 @@ fn main() {
         Ok(agent) => (agent, None),
         Err(problem) => (None, Some(problem)),
     };
+    let agent: Agent = Arc::new(Mutex::new(agent));
+    let (watched, folder) = (agent.clone(), data.clone());
+    std::thread::spawn(move || watch(watched, args, folder, port));
     if let Err(e) = window(&url, &data, agent, problem) {
         eprintln!("cannot open the window: {e}");
     }
 }
 
-/// Width of the companion; its height follows what it shows.
-const COMPANION: (f64, f64) = (420.0, 210.0);
+/// Size of the companion at first; it follows what it shows.
+const COMPANION: (f64, f64) = (224.0, 210.0);
 
 /// What the pages and the shortcut ask of the windows.
 #[derive(Debug, PartialEq)]
@@ -59,8 +69,11 @@ enum Ask {
     Float(String),
     /// Close the companion and show the main window with its chat.
     Restore(String),
-    Height(f64),
-    Drag,
+    Size(f64, f64),
+    /// What of the companion shows something: boxes as left, top, right and bottom in its page.
+    Shape(Vec<[i32; 4]>),
+    /// Move the companion with the mouse, held at this point of its page.
+    Drag(f64, f64),
     Toggle,
 }
 
@@ -72,8 +85,21 @@ impl Ask {
         match what {
             "float" => Some(Ask::Float(chat)),
             "restore" => Some(Ask::Restore(chat)),
-            "height" => rest.parse().ok().filter(|h: &f64| h.is_finite()).map(|h| Ask::Height(h.clamp(120.0, 640.0))),
-            "drag" => Some(Ask::Drag),
+            "size" | "drag" => {
+                let (x, y) = rest.split_once(',')?;
+                let number = |n: &str| n.parse().ok().filter(|n: &f64| n.is_finite());
+                let (x, y) = (number(x)?, number(y)?);
+                Some(if what == "drag" { Ask::Drag(x, y) } else { Ask::Size(x.clamp(180.0, 420.0), y.clamp(120.0, 640.0)) })
+            }
+            "shape" => {
+                let side = |n: &str| n.parse().ok().filter(|n: &i32| n.abs() < 4000);
+                let boxes: Option<Vec<[i32; 4]>> = rest
+                    .split(';')
+                    .take(400)
+                    .map(|b| b.split(',').map(side).collect::<Option<Vec<i32>>>()?.try_into().ok())
+                    .collect();
+                boxes.map(Ask::Shape)
+            }
             _ => None,
         }
     }
@@ -134,7 +160,88 @@ fn give_back_keyboard() {
     }
 }
 
-/// The orb over other apps: no frame, always on top, and it never takes the
+/// Makes the companion as large as it needs, with its middle where it was.
+fn resize(window: &Window, width: f64, height: f64) {
+    let scale = window.scale_factor();
+    let (width, height) = ((width * scale).round() as i32, (height * scale).round() as i32);
+    let mut now = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe {
+        GetWindowRect(window.hwnd() as _, &mut now);
+        if (now.right - now.left, now.bottom - now.top) != (width, height) {
+            let left = now.left + (now.right - now.left - width) / 2;
+            SetWindowPos(window.hwnd() as _, std::ptr::null_mut(), left, now.top, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Moves the companion with the mouse until the button is let go. Windows' own
+/// way draws an empty box in its place when "Show window contents while
+/// dragging" is off.
+fn drag(window: &Window, x: f64, y: f64) {
+    let scale = window.scale_factor();
+    let (x, y) = ((x * scale).round() as i32, (y * scale).round() as i32);
+    let window = window.hwnd();
+    std::thread::spawn(move || unsafe {
+        let button = if GetSystemMetrics(SM_SWAPBUTTON) != 0 { VK_RBUTTON } else { VK_LBUTTON };
+        let mut last = None;
+        while GetAsyncKeyState(i32::from(button)) < 0 {
+            let mut to = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut to) != 0 && last != Some((to.x, to.y)) {
+                last = Some((to.x, to.y));
+                // Fails once the window is closed, and then there is nothing to move.
+                if SetWindowPos(window as _, std::ptr::null_mut(), to.x - x, to.y - y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) == 0 {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    });
+}
+
+/// Cuts a window to these boxes of its page. What is outside them is not there:
+/// nothing is drawn, and clicks go to the app underneath.
+fn cut(window: &Window, boxes: &[[i32; 4]]) {
+    let (Ok(page), Ok(corner)) = (window.inner_position(), window.outer_position()) else { return };
+    let (dx, dy) = (page.x - corner.x, page.y - corner.y);
+    let scale = window.scale_factor();
+    let down = |n: i32| (f64::from(n) * scale).floor() as i32;
+    let up = |n: i32| (f64::from(n) * scale).ceil() as i32;
+    unsafe {
+        let all = CreateRectRgn(0, 0, 0, 0);
+        for &[left, top, right, bottom] in boxes {
+            let one = CreateRectRgn(down(left) + dx, down(top) + dy, up(right) + dx, up(bottom) + dy);
+            CombineRgn(all, all, one, RGN_OR);
+            DeleteObject(one);
+        }
+        // The window owns it from here on, unless it was not taken.
+        if SetWindowRgn(window.hwnd() as _, all, 1) == 0 {
+            DeleteObject(all);
+        }
+    }
+}
+
+/// A window cut to a shape gets an old title bar painted into it if it has one,
+/// even a hidden one, and tao gives its windows a hidden one. This takes the
+/// title bar out of every style the window is given, and paints no frame.
+unsafe extern "system" fn without_title_bar(window: HWND, message: u32, w: usize, l: isize, _id: usize, _data: usize) -> isize {
+    /// Two messages of Windows' themes that paint a title bar; they have no public name.
+    const DRAW_CAPTION: u32 = 0xAE;
+    const DRAW_FRAME: u32 = 0xAF;
+    match message {
+        WM_NCPAINT | DRAW_CAPTION | DRAW_FRAME => return 0,
+        // Told not to paint, it still has to learn whether it is active.
+        WM_NCACTIVATE => return DefSubclassProc(window, message, w, -1),
+        WM_STYLECHANGING if w as i32 == GWL_STYLE => {
+            let style = &mut *(l as *mut STYLESTRUCT);
+            style.styleNew = style.styleNew & !(WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX) | WS_POPUP;
+            return 0;
+        }
+        _ => {}
+    }
+    DefSubclassProc(window, message, w, l)
+}
+
+/// The face over other apps: no frame, always on top, and it never takes the
 /// keyboard from the app the user is in.
 fn companion(
     target: &EventLoopWindowTarget<Ask>,
@@ -162,6 +269,25 @@ fn companion(
         .with_focused(false)
         .build(target)
         .map_err(|e| e.to_string())?;
+    // The face is not in the pictures Ultron takes of the screen (an idea of
+    // DeskDive's): it would otherwise show up in every one.
+    // A debug build leaves it in, to check how it looks.
+    unsafe {
+        if !cfg!(debug_assertions) {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowDisplayAffinity(
+                window.hwnd() as _,
+                windows_sys::Win32::UI::WindowsAndMessaging::WDA_EXCLUDEFROMCAPTURE,
+            );
+        }
+        SetWindowSubclass(window.hwnd() as _, Some(without_title_bar), 1, 0);
+        let style = GetWindowLongW(window.hwnd() as _, GWL_STYLE);
+        SetWindowLongW(window.hwnd() as _, GWL_STYLE, style);
+        let same = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        SetWindowPos(window.hwnd() as _, std::ptr::null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | same);
+        // Windows 11 draws a thin line around every window, this one too.
+        let none = DWMWA_COLOR_NONE;
+        DwmSetWindowAttribute(window.hwnd() as _, DWMWA_BORDER_COLOR as u32, (&raw const none).cast(), 4);
+    }
     let webview = page(context, url, asks)
         .with_transparent(true)
         .with_focused(false)
@@ -171,7 +297,37 @@ fn companion(
     Ok((webview, window))
 }
 
-fn window(url: &str, data: &Path, mut agent: Option<Child>, problem: Option<String>) -> Result<(), String> {
+/// The agent started here. Empty once the window is closed, or if it was
+/// running before.
+type Agent = Arc<Mutex<Option<Child>>>;
+
+/// Starts the agent again if it ever stops by itself, but gives up when it
+/// keeps stopping.
+fn watch(agent: Agent, args: Vec<String>, data: PathBuf, port: u16) {
+    const TRIES: usize = 5;
+    let mut tries = 0;
+    while tries < TRIES {
+        std::thread::sleep(Duration::from_millis(500));
+        let running = match agent.lock().unwrap().as_mut() {
+            None => return,
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+        };
+        if running {
+            continue;
+        }
+        tries += 1;
+        // Not while holding the lock: closing the window must not wait for it.
+        let Ok(mut next) = start(&args, &data, port) else { continue };
+        let mut held = agent.lock().unwrap();
+        if held.is_none() {
+            let _ = next.kill();
+            return;
+        }
+        *held = Some(next);
+    }
+}
+
+fn window(url: &str, data: &Path, agent: Agent, problem: Option<String>) -> Result<(), String> {
     let mut builder = EventLoopBuilder::<Ask>::with_user_event();
     let hotkey: std::sync::Arc<std::sync::OnceLock<EventLoopProxy<Ask>>> = Default::default();
     let pressed = hotkey.clone();
@@ -249,18 +405,23 @@ fn window(url: &str, data: &Path, mut agent: Option<Child>, problem: Option<Stri
                             "window.dispatchEvent(new CustomEvent('ultron:chat', {{ detail: '{chat}' }}))"
                         ));
                     }
-                    Ask::Height(height) => {
+                    Ask::Size(width, height) => {
                         if let Some((_, window)) = &floating {
-                            window.set_inner_size(LogicalSize::new(COMPANION.0, height));
+                            resize(window, width, height);
                         }
                         // Its first size means that the page is up.
                         if std::mem::take(&mut just_opened) {
                             give_back_keyboard();
                         }
                     }
-                    Ask::Drag => {
+                    Ask::Shape(boxes) => {
                         if let Some((_, window)) = &floating {
-                            let _ = window.drag_window();
+                            cut(window, &boxes);
+                        }
+                    }
+                    Ask::Drag(x, y) => {
+                        if let Some((_, window)) = &floating {
+                            drag(window, x, y);
                         }
                     }
                     _ => {}
@@ -273,7 +434,8 @@ fn window(url: &str, data: &Path, mut agent: Option<Child>, problem: Option<Stri
                     return;
                 }
                 floating = None;
-                if let Some(mut child) = agent.take() {
+                let stopped = agent.lock().unwrap().take();
+                if let Some(mut child) = stopped {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
@@ -294,6 +456,8 @@ fn start(args: &[String], data: &Path, port: u16) -> Result<Child, String> {
         .ok_or("cannot find the agent's folder")?;
     let agent = home.join("target").join("release").join("ultron-agent.exe");
     std::fs::create_dir_all(data).map_err(|e| format!("cannot make {}: {e}", data.display()))?;
+    // Kept once, to see why the last run ended.
+    let _ = std::fs::rename(data.join("ultron.log"), data.join("ultron.previous.log"));
     let log = std::fs::File::create(data.join("ultron.log")).map_err(|e| e.to_string())?;
     let errors = log.try_clone().map_err(|e| e.to_string())?;
     let mut child = Command::new(&agent)
@@ -360,9 +524,10 @@ mod tests {
     fn reads_what_the_page_asks() {
         assert_eq!(Ask::read("float:ab-12"), Some(Ask::Float("ab-12".into())));
         assert_eq!(Ask::read("restore:x');alert(1)//"), Some(Ask::Restore("xalert1".into())));
-        assert_eq!(Ask::read("height:9000"), Some(Ask::Height(640.0)));
-        assert_eq!(Ask::read("drag"), Some(Ask::Drag));
-        for nothing in ["", "toggle", "height:NaN", "height:", "run:cmd"] {
+        assert_eq!(Ask::read("size:300,9000"), Some(Ask::Size(300.0, 640.0)));
+        assert_eq!(Ask::read("drag:88,-4"), Some(Ask::Drag(88.0, -4.0)));
+        assert_eq!(Ask::read("shape:0,-4,20,30;5,6,7,8"), Some(Ask::Shape(vec![[0, -4, 20, 30], [5, 6, 7, 8]])));
+        for nothing in ["", "toggle", "drag", "shape:", "shape:1,2,3", "shape:1,2,3,x", "shape:1,2,3,99999", "size:300,NaN", "size:300", "run:cmd"] {
             assert_eq!(Ask::read(nothing), None, "{nothing}");
         }
     }

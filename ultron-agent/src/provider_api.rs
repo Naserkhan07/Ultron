@@ -87,6 +87,7 @@ fn apply(app: &App, provider: &mut Value, body: &Value) -> Result<(), Rejected> 
 
 async fn configure(State(app): AppState, Path(id): Path<String>, Json(body): Json<Value>) -> Reply {
     app.providers.update(&id, |p| apply(&app, p, &body)).map_err(refuse)?;
+    crate::lineup::key_changed(&app, &id);
     ok(app.providers.view(&id).map_err(refuse)?)
 }
 

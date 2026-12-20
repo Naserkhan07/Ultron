@@ -6,7 +6,7 @@ const ipc = (window as { ipc?: { postMessage(message: string): void } }).ipc;
 
 const query = new URLSearchParams(location.search);
 
-/** Whether this page is the small orb that floats over other apps. */
+/** Whether this page is the small face that floats over other apps. */
 export const isCompanion = query.has("companion");
 export const companionChat = query.get("chat") || undefined;
 
@@ -17,6 +17,10 @@ export const toWindow = {
   float: (chat?: string) => ipc?.postMessage(`float:${chat ?? ""}`),
   /** Close the companion and show the main window with this chat. */
   restore: (chat?: string) => ipc?.postMessage(`restore:${chat ?? ""}`),
-  height: (pixels: number) => ipc?.postMessage(`height:${Math.ceil(pixels)}`),
-  drag: () => ipc?.postMessage("drag"),
+  size: (width: number, height: number) => ipc?.postMessage(`size:${Math.ceil(width)},${Math.ceil(height)}`),
+  /** The parts of the page that show something. The window is cut to them. */
+  shape: (boxes: [number, number, number, number][]) =>
+    ipc?.postMessage(`shape:${boxes.map(([x, y, w, h]) => [Math.floor(x), Math.floor(y), Math.ceil(x + w), Math.ceil(y + h)].join(",")).join(";")}`),
+  /** Move it with the mouse, held at this point of the page. */
+  drag: (x: number, y: number) => ipc?.postMessage(`drag:${Math.round(x)},${Math.round(y)}`),
 };

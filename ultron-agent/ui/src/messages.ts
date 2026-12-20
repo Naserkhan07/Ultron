@@ -27,6 +27,9 @@ const created = (item: Item) => {
   return at ? { createdAt: new Date(at) } : {};
 };
 
+/** Whether an item is an internal screen capture sent to the model mid-turn. */
+export const isScreenCapture = (item: Item) =>
+  item.metadata?.screen === true || item.content.some((c) => c?.screen === true);
 /** A passage replied to is saved as "> " lines in front of the text. */
 export const QUOTED = /^((?:> .*\n)+\n)([\s\S]+)$/;
 
@@ -95,6 +98,7 @@ export function toThread(
   };
 
   for (const item of items) {
+    if (isScreenCapture(item)) continue;
     if (item.role === "user") {
       close(false);
       out.push(userMessage(item));

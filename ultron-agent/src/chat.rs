@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use crate::{
     App, agents,
     context::{self, Summary},
-    browser, draw, gate, instant, mcp, media, pilot, thinking, toolbox,
+    browser, draw, gate, instant, mcp, media, pilot, thinking, toolbox, vision, screencheck,
     lineup::{self, Failure},
     providers::ModelSlot,
     store::now,
@@ -29,6 +29,8 @@ use crate::{
 
 /// Model calls allowed in one turn before it is cut off.
 const MAX_STEPS: usize = 25;
+/// More rounds are allowed while working live on the screen.
+const LIVE_STEPS: usize = 60;
 
 /// Events of a running turn. Late subscribers replay from the start.
 pub struct Run {
@@ -339,6 +341,18 @@ fn data_part(data: Value, index: Option<u8>) -> Value {
            "object": "content", "msg_id": null, "data": data})
 }
 
+fn screen_message(info: &TurnInfo, ordinal: usize, text: &str, path: Option<String>) -> Value {
+    let mut parts = vec![text_part(text, None, false, None)];
+    if let Some(path) = path {
+        parts.push(json!({"type": "image", "image_url": path, "screen": true, "filename": "screen.jpg", "file_name": "screen.jpg",
+               "object": "content", "status": "completed", "delta": false, "index": null, "msg_id": null}));
+    }
+    let mut metadata = info.metadata(ordinal);
+    metadata["screen"] = json!(true);
+    let id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+    message(&id, "message", "user", parts, "completed", &metadata)
+}
+
 fn tool_message(run: &Run, id: String, kind: &str, role: &str, part: Value, metadata: &Value) -> Value {
     run.push(message(&id, kind, role, vec![], "in_progress", metadata), true);
     let mut streamed = part.clone();
@@ -408,6 +422,9 @@ async fn perform(app: &App, turn: &Turn, outside: &[mcp::Offered], call: &ToolCa
     if !app.toolbox.is_on(&call.name) {
         return Err("The user has switched this tool off".into());
     }
+    if crate::takeover::stopped() {
+        return Err(crate::takeover::STOPPED.into());
+    }
     if browser::is_browser_tool(&call.name) {
         if browser::changes_page(&call.name, &args) {
             let described = app.browser.describe(&args).await;
@@ -445,8 +462,56 @@ async fn perform(app: &App, turn: &Turn, outside: &[mcp::Offered], call: &ToolCa
         }
         return drawn;
     }
+    if call.name == vision::LIVE {
+        if turn.unattended {
+            return Err("Live mode is only for when the user is present".into());
+        }
+        if args["action"] == "stop" {
+            app.vision.set_live(&turn.session_id, false);
+            return Ok("Live mode is off.".into());
+        }
+        if !app.vision.allowed() {
+            let shown = json!({"command": "Watch your screen live while working, and send pictures of it to the AI model"});
+            let why = "Ultron will capture your screen repeatedly and show the pictures to the model. Press Escape twice to stop. Your yes holds until you close Ultron";
+            if !app.approvals.ask_to_act(&turn.session_id, &call.name, &shown, why).await {
+                return Err(SAID_NO.into());
+            }
+            app.vision.allow();
+        }
+        app.vision.set_live(&turn.session_id, true);
+        return Ok(format!(
+            "Live mode is on{}. After each step you will get the screen automatically; stop with live stop when done.",
+            args["goal"].as_str().map(|g| format!(" for: {g}")).unwrap_or_default()
+        ));
+    }
+    if vision::is_vision_tool(&call.name) {
+        if turn.unattended {
+            return Err("A picture of the screen is only taken while the user is present".into());
+        }
+        if !app.vision.allowed() {
+            let shown = json!({"command": "Take pictures of your screen and send them to the AI model"});
+            let why = "Ultron will capture your screen and show the picture to the model. Your yes holds until you close Ultron";
+            if !app.approvals.ask_to_act(&turn.session_id, &call.name, &shown, why).await {
+                return Err(SAID_NO.into());
+            }
+            app.vision.allow();
+        }
+        return app.vision.run(app, &args).await;
+    }
+    if call.name == screencheck::WATCH {
+        // Reads the screen on this PC only; nothing is sent anywhere.
+        return app.vision.watch(&args).await;
+    }
     if pilot::is_pilot_tool(&call.name) {
-        return app.pilot.run(app, &turn.session_id, &call.name, &args).await.map(tools::truncate);
+        // Before and after an act or open, compare the screen here, with no model.
+        let checking = matches!(call.name.as_str(), pilot::ACT | pilot::OPEN) && app.toolbox.is_on(screencheck::WATCH);
+        let before = if checking { app.vision.latest().await } else { None };
+        let mut said = app.pilot.run(app, &turn.session_id, &call.name, &args).await.map(tools::truncate)?;
+        if let Some(check) = app.vision.check(before).await {
+            said.push_str("\n\n");
+            said.push_str(&check);
+        }
+        return Ok(said);
     }
     if agents::is_agent_tool(&call.name) {
         return agents::run(app, &call.name, &args).await;
@@ -484,6 +549,8 @@ async fn converse(
     open: &mut Option<Block>,
 ) -> anyhow::Result<()> {
     app.approvals.begin(&turn.session_id);
+    crate::takeover::clear();
+    app.vision.set_live(&turn.session_id, false);
     if instantly(app, run, turn, info, output).await {
         return Ok(());
     }
@@ -503,7 +570,11 @@ async fn converse(
     } else {
         compact(app, &turn.chat_id, &history, &system, overhead).await
     };
-    for _ in 0..MAX_STEPS {
+    for step in 0.. {
+        let limit = if app.vision.is_live(&turn.session_id) { LIVE_STEPS } else { MAX_STEPS };
+        if step >= limit {
+            break;
+        }
         let mut calls = Vec::new();
         let started = output.len();
         let request = context::request(&system, &history, summary.as_ref());
@@ -562,15 +633,34 @@ async fn converse(
         for call in &calls {
             output.push(tool_request(run, info, output.len(), call));
         }
+        let mut screens = Vec::new();
         for call in &calls {
-            let result = perform(app, turn, &outside, call).await;
+            let result = perform(app, turn, &outside, call).await.map(|text| {
+                let (text, screen) = vision::split(&text);
+                screens.extend(screen);
+                text
+            });
             output.push(tool_result(run, info, output.len(), call, result));
+        }
+        // Live: a fresh look at the screen after every step, controls and picture
+        // together (the controls from Windows, the picture from the capture).
+        if app.vision.is_live(&turn.session_id) && !crate::takeover::stopped() && calls.iter().any(|c| c.name != vision::LIVE) {
+            let controls = app.pilot.run(app, &turn.session_id, pilot::LOOK, &json!({})).await.unwrap_or_else(|e| e);
+            let shot = app.vision.run(app, &json!({})).await.unwrap_or_else(|e| e);
+            let (said, picture) = vision::split(&shot);
+            screens.extend(picture);
+            let text = format!("(Live: the screen after your last step.)\n{}\n{said}", context::clip(&controls, 3_500));
+            output.push(screen_message(info, output.len(), &text, screens.pop()));
+        }
+        // A model sees a picture only in a user message, after all tool results.
+        for path in screens {
+            output.push(screen_message(info, output.len(), "(The screen capture from the see tool above.)", Some(path)));
         }
         // Save now so that actions already taken survive a crash.
         save(app, &turn.chat_id, output);
         history.extend_from_slice(&output[started..]);
     }
-    anyhow::bail!("stopped after {MAX_STEPS} rounds of tool calls")
+    anyhow::bail!("stopped after too many rounds of tool calls")
 }
 
 /// Has the next model continue an answer that broke off.

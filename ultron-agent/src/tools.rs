@@ -167,6 +167,7 @@ impl Tools {
             };
         }
         let (key, default) = match name {
+            "execute_shell_command" if is_plain_launch(args["command"].as_str().unwrap_or_default()) => return Access::Allowed,
             "execute_shell_command" => return Access::Ask("Shell commands can change anything on this computer"),
             "read_file" | "write_file" | "edit_file" => ("file_path", ""),
             "list_dir" | "grep_search" | "glob_search" => ("path", "."),
@@ -488,6 +489,27 @@ fn recalculate(file: &Path, output: Option<&Path>, package: &office::Package, fo
     result
 }
 
+/// A command that only starts an app or a page by its everyday name, such as
+/// `Start-Process chrome` or `start https://youtube.com`: no paths, no chaining,
+/// no scripts. Opening things needs no approval.
+fn is_plain_launch(command: &str) -> bool {
+    let command = command.trim();
+    let launcher = ["start-process ", "start ", "explorer.exe ", "explorer "];
+    let lower = command.to_lowercase();
+    let Some(rest) = launcher.iter().find_map(|l| lower.starts_with(l).then(|| command[l.len()..].trim())) else { return false };
+    let rest = rest.trim_start_matches("\"\" ").trim().trim_matches(|c| c == '"' || c == '\'');
+    if rest.is_empty() || rest.chars().any(|c| ";&|<>`$(){}\n\r,@%*?".contains(c) || c == '"' || c == '\'') {
+        return false;
+    }
+    let lower = rest.to_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return !lower.contains(' ');
+    }
+    // A bare name (chrome, ms-teams:, notepad.exe, calc): no folders, no scripts.
+    let scripts = [".ps1", ".bat", ".cmd", ".vbs", ".js", ".msi", ".lnk", ".scr", ".com", ".hta", ".wsf", ".reg", ".jar"];
+    !rest.contains(['\\', '/']) && !scripts.iter().any(|s| lower.ends_with(s)) && !rest.contains(' ')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -530,6 +552,13 @@ mod tests {
         // `..` below a folder that does not exist must not slip past the check.
         assert_ne!(access("read_file", "missing/../../other/a.txt"), Access::Allowed);
         assert!(matches!(tools.access("execute_shell_command", &json!({}), &[]), Access::Ask(_)));
+        let launches = |command: &str| matches!(tools.access("execute_shell_command", &json!({"command": command}), &[]), Access::Allowed);
+        for ok in ["Start-Process chrome", "start notepad", "start \"\" https://youtube.com", "Start-Process 'ms-teams:'", "explorer.exe calc"] {
+            assert!(launches(ok), "{ok}");
+        }
+        for no in ["Start-Process chrome; rm -r x", "start C:\\tmp\\a.exe", "start evil.bat", "start chrome --args", "Start-Process cmd -Verb RunAs", "del x", "start a | b", "start $env:x"] {
+            assert!(!launches(no), "{no}");
+        }
         assert!(matches!(tools.access("anything_else", &json!({}), &[]), Access::Refused(_)));
         // A skill's folder may be read without asking, but not written.
         let skill = root.join("agent").join("skills").join("pdf");

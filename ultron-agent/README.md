@@ -42,7 +42,7 @@ as many mistakes with Indian English in a noisy room. To use it, unpack
 **Voice.** The microphone button writes your words into the message box while you talk.
 Voice Mode (sidebar, or Alt+Shift+V) is hands-free: it listens, answers aloud and listens
 again. Speech is recognised and spoken on this computer; the words go to the model you chose.
-The orb in `ui/src/voice/` comes from Open Ultron (Apache-2.0, see `NOTICE`).
+The face is [visi](https://github.com/joshkim456/visi) (MIT).
 
 ## Data
 

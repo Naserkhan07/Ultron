@@ -156,7 +156,7 @@ fn turns_after<'a>(messages: &'a [Value], id: &str) -> &'a [Value] {
     let Some(at) = messages.iter().position(|m| m["id"] == id || m["metadata"]["client_message_id"] == id) else {
         return &[];
     };
-    let next = messages[at + 1..].iter().position(|m| m["role"] == "user");
+    let next = messages[at + 1..].iter().position(|m| m["role"] == "user" && !context::is_screen_message(m));
     next.map_or(&[], |offset| &messages[at + 1 + offset..])
 }
 
@@ -445,7 +445,8 @@ mod tests {
     #[test]
     fn returns_only_later_turns() {
         let message = |id: &str, role: &str| json!({"id": id, "role": role, "metadata": {"client_message_id": format!("c-{id}")}});
-        let chat = [message("u1", "user"), message("a1", "assistant"), message("u2", "user"), message("a2", "assistant")];
+        let screen = json!({"id": "s1", "role": "user", "metadata": {"screen": true}});
+        let chat = [message("u1", "user"), screen, message("a1", "assistant"), message("u2", "user"), message("a2", "assistant")];
         assert_eq!(turns_after(&chat, "u1").len(), 2);
         assert_eq!(turns_after(&chat, "c-u1")[0]["id"], "u2");
         assert!(turns_after(&chat, "a2").is_empty());
