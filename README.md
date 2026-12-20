@@ -6,10 +6,10 @@
 Talk to it or type, and let it work with your files, apps and browser.</p>
 
 <p align="center">
-  <img src="assets/readme/voice-mode.gif" width="640" alt="Voice Mode: a spoken question, then the orb glows while Ultron speaks the answer">
+  <img src="assets/readme/voice-mode.gif" width="640" alt="Voice Mode: Ultron holds a hand to its ear for a spoken question, thinks, then speaks the answer with its hands">
 </p>
 <p align="center">
-  <a href="assets/readme/ultron-demo.mp4"><b>Watch the 1-minute demo</b></a> (no sound) ·
+  <a href="assets/readme/ultron-demo.mp4"><b>Watch the 40-second demo</b></a> (no sound) ·
   <a href="#install">Install</a> ·
   <a href="GUIDE.md">User guide</a>
 </p>
@@ -24,7 +24,7 @@ Talk to it or type, and let it work with your files, apps and browser.</p>
 | **Free models in line** | Ultron picks the model. When one is used up, the next goes on from the same point. It never uses one that costs money. |
 | **Opens anything** | "Open Teams", "open my Gmail", "play Believer on YouTube", "chrome kholo". Simple requests like these run in about a second without a model, so they use none of your limit. |
 | **Desktop control** | Looks at an app's buttons and fields, uses them, and checks the result. It takes no screenshots. |
-| **Screen vision** | Live screen capture (Windows Desktop Duplication): for canvases, games and video that have no readable controls, it looks at a picture of the screen or one window, and can wait for the screen to change. It asks once per chat. |
+| **Screen vision** | Live screen capture (Windows Desktop Duplication): for canvases, games and video that have no readable controls, it looks at a picture of the screen or one window, and can wait for the screen to change. It asks once, until you close Ultron. |
 | **Screen checks** | After every click or key press Ultron compares the screen and reads its text on your PC (Windows' offline OCR), so it knows whether the action worked without using a model. The `watch` tool waits, checking about every 1.5 seconds, for text to appear or a page to settle. Nothing leaves your PC. |
 | **Safety stop** | Press **Escape twice** on your keyboard at any time and Ultron stops using the mouse and keyboard at once. Moving the mouse yourself also stops a click or drawing. The face never appears in Ultron's screenshots. |
 | **Live mode** | For jobs on the screen it cannot do in one go, Ultron works live: after every step it gets the numbered controls of the front window, what changed, and a picture, then decides the next step. It asks first, ends after 10 minutes, and stops when you press Escape twice. |
@@ -39,7 +39,7 @@ Talk to it or type, and let it work with your files, apps and browser.</p>
 
 **Dictation.** Words are written while you talk.
 
-![Dictation: words appear in the message box under the glowing orb](assets/readme/dictation.gif)
+![Dictation: words appear in the message box while Ultron listens with a hand to its ear](assets/readme/dictation.gif)
 
 | Chat | It asks before it acts |
 |---|---|

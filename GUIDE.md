@@ -40,7 +40,7 @@ The first time, open Voice Mode in the big window once and allow the microphone 
 To dictate into the message box instead, click the **microphone** there. `Enter` sends, and `Esc`
 stops while keeping the text.
 
-![Dictation: the orb glows while words appear in the message box](assets/readme/dictation.png)
+![Dictation: Ultron listens while words appear in the message box](assets/readme/dictation.png)
 
 Turn the microphone off when you talk to someone else. In Voice Mode, what Ultron hears is sent to
 your model when you pause.
