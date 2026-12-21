@@ -10,6 +10,7 @@ mod cron;
 mod cron_api;
 mod desktop;
 mod draw;
+mod finder;
 mod gate;
 mod instant;
 mod mcp;
@@ -193,12 +194,12 @@ async fn main() -> anyhow::Result<()> {
     // Off limits even with approval. The workspace may sit inside the data
     // folder, so the data folder's files are listed one by one.
     let mut off_limits = vec![secret.clone()];
-    off_limits.extend(["chats.json", "chats.tmp", "active_model.json", "providers", ".master_key", ".master_key.tmp", "skills.json", "mcp.json", "mcp.tmp", "cron.json", "cron.tmp", "tools.json", "thinking.json", "models.json", "browser"].map(|f| data_dir.join(f)));
+    off_limits.extend(["chats.json", "chats.tmp", "active_model.json", "providers", ".master_key", ".master_key.tmp", "skills.json", "mcp.json", "mcp.tmp", "cron.json", "cron.tmp", "tools.json", "thinking.json", "models.json", "icons.json", "browser"].map(|f| data_dir.join(f)));
 
     let agent_dir = qwenpaw.join("workspaces").join("default");
     let app = Arc::new(App {
         browser: browser::Browser::new(&data_dir, args.port),
-        pilot: Default::default(),
+        pilot: pilot::Pilot::new(data_dir.join("icons.json")),
         board: Default::default(),
         toolbox: toolbox::Toolbox::open(data_dir.join("tools.json")),
         thinking: thinking::Thinking::open(data_dir.join("thinking.json")),

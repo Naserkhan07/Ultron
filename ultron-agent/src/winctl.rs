@@ -94,6 +94,9 @@ pub fn parse_keys(keys: &str) -> Result<Vec<u16>, String> {
 }
 
 #[cfg(windows)]
+pub use native::handle;
+
+#[cfg(windows)]
 mod native {
     use serde_json::Value;
     use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -110,7 +113,7 @@ mod native {
     use super::parse_keys;
 
     /// The window behind an id like `w-262954`.
-    fn handle(id: &str) -> Result<HWND, String> {
+    pub fn handle(id: &str) -> Result<HWND, String> {
         let number: isize = id.trim_start_matches("w-").parse().map_err(|_| "that window is gone")?;
         let hwnd = HWND(number as *mut _);
         if unsafe { IsWindow(Some(hwnd)) }.as_bool() { Ok(hwnd) } else { Err("that window is gone".into()) }
@@ -151,7 +154,7 @@ mod native {
             let mut last = from;
             // A long way takes more steps, so the speed looks like a hand's.
             let distance = f64::from(x - from.x).hypot(f64::from(y - from.y));
-            let steps = ((distance / 35.0) as i32).clamp(10, 36);
+            let steps = ((distance / 45.0) as i32).clamp(8, 24);
             for step in 1..=steps {
                 let mut now = POINT::default();
                 if crate::takeover::stopped() || GetCursorPos(&mut now).is_err() || (now.x - last.x).abs() > 4 || (now.y - last.y).abs() > 4 {
@@ -194,7 +197,7 @@ mod native {
                 super::HAND_ON_MOUSE.into()
             });
         }
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        std::thread::sleep(std::time::Duration::from_millis(60));
         if crate::takeover::stopped() {
             return Err(crate::takeover::STOPPED.into());
         }

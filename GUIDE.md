@@ -52,6 +52,8 @@ your model when you pause.
 - **Quote:** select text in an answer and click **Quote** to ask about that part.
 - **Edit or redo:** use the pencil on your message, or the circular arrow under an answer.
 - **Read aloud:** use the speaker under an answer.
+- **Any app:** say what to press in any open app, also a game or a player. Ultron finds the text and the icons in its window with their exact
+  place, on your PC. An icon it does not know it points at first and reads its tip; if there is none, it asks you before pressing.
 - **Tools:** the **All tools** button switches each tool on or off.
 
 | Shortcut | Does |

@@ -94,7 +94,7 @@ fn plain(text: &str) -> String {
 }
 
 /// How many letters differ. Speech often gets one or two wrong.
-fn distance(a: &str, b: &str) -> usize {
+pub fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut row: Vec<usize> = (0..=b.len()).collect();
     for (i, x) in a.chars().enumerate() {

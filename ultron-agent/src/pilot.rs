@@ -4,13 +4,14 @@
 //! cannot be undone (`gate`). Where Freefall reads screenshots this reads the
 //! app's own controls, so any text model can use it.
 
-use std::{sync::Mutex, time::Duration};
+use std::{path::PathBuf, sync::Mutex, time::Duration};
 
 use serde_json::{Value, json};
 
 use crate::{
     App, context,
     desktop::{Desktop, Window},
+    finder::{self, Area, Kind, Thing},
     gate::{self, Place, Verdict},
     instant::Intent,
     opener::{self, Opener, Target},
@@ -24,6 +25,13 @@ pub const ACT: &str = "act";
 const MAX_LINES: usize = 10;
 const MAX_ELEMENTS: usize = 150;
 const MAX_LOOK: usize = 9_000;
+/// What is only seen in the picture, beside what the app tells.
+const MAX_SEEN: usize = 90;
+/// How long a look after an act waits for the app's own list of controls. Big
+/// apps take two seconds; the picture has what is needed long before.
+const PATIENCE: Duration = Duration::from_millis(650);
+/// How long the next thing to press may take to come up.
+const COMES_UP: Duration = Duration::from_millis(3_000);
 /// Keys that mean the same whatever window is in front.
 const MEDIA: [&str; 6] = ["volumeup", "volumedown", "mute", "playpause", "nexttrack", "prevtrack"];
 
@@ -39,12 +47,14 @@ struct Element {
     name: String,
     secret: bool,
     middle: Option<(i32, i32)>,
+    /// For what was found in the picture: the app itself does not tell of it.
+    seen: Option<Thing>,
 }
 
 impl Element {
     /// Something to press, not to write in.
     fn is_button(&self) -> bool {
-        matches!(self.role.as_str(), "button" | "menuitem" | "link" | "tab" | "checkbox" | "radiobutton")
+        matches!(self.role.as_str(), "button" | "menuitem" | "link" | "tab" | "checkbox" | "radiobutton" | "icon")
     }
 
     /// Models also "type" on a calculator's keys. That is a press if the text
@@ -56,24 +66,42 @@ impl Element {
         Err(format!("this is the {}, not a field, so \"{text}\" was not entered; press the right button by its name, such as press \"Name\"", self.label()))
     }
 
+    /// An icon seen in the picture that nobody has named.
+    fn is_unknown(&self) -> bool {
+        self.name.is_empty() && self.seen.as_ref().is_some_and(|s| s.kind == Kind::Icon)
+    }
+
     fn label(&self) -> String {
+        if self.is_unknown() {
+            let (x, y) = self.middle.unwrap_or_default();
+            return format!("the icon without a name at {x},{y}");
+        }
         format!("{} \"{}\"", self.role, self.name)
     }
 }
 
 /// What is on a key, and what Windows calls it.
-const SIGNS: [(&str, &str); 22] = [
+const SIGNS: [(&str, &str); 27] = [
     ("0", "zero"), ("1", "one"), ("2", "two"), ("3", "three"), ("4", "four"), ("5", "five"), ("6", "six"), ("7", "seven"),
     ("8", "eight"), ("9", "nine"), ("+", "plus"), ("-", "minus"), ("\u{2212}", "minus"), ("*", "multiply by"), ("x", "multiply by"),
     ("\u{d7}", "multiply by"), ("/", "divide by"), ("\u{f7}", "divide by"), ("=", "equals"), ("%", "percent"), ("c", "clear"),
-    ("ce", "clear entry"),
+    // What the picture of these signs is called.
+    ("ce", "clear entry"), ("x", "close"), ("\u{d7}", "close"), ("+", "add"), ("-", "minimize"),
+    ("\u{2212}", "minimize"),
 ];
 
 /// Whether a control with this name is the one meant by `said`. Only the
 /// whole name counts: "Delete" must never press "Delete all".
 fn called(name: &str, said: &str) -> bool {
     let plain = |text: &str| {
-        let text = text.trim().trim_end_matches(['.', '\u{2026}', ':']).to_lowercase();
+        let mut text = text.trim().trim_end_matches(['.', '\u{2026}', ':']).to_lowercase();
+        // Some apps put the keys in the name: "Unmute (Ctrl+Shift+M)".
+        if let Some((before, keys)) = text.strip_suffix(')').and_then(|t| t.rsplit_once('('))
+            && !before.trim().is_empty()
+            && winctl::parse_keys(&keys.replace(' ', "")).is_ok()
+        {
+            text = before.to_string();
+        }
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     let (name, meant) = (plain(name), plain(said));
@@ -97,6 +125,15 @@ fn find_named(elements: &[Element], number: Option<usize>, name: &str) -> Result
     match found.as_slice() {
         [one] => Ok(*one),
         [] => {
+            // Text read from a picture can be a letter off: "Hiah Scores".
+            let said = letters(name);
+            let off = |e: &Element| {
+                let read = letters(&e.name);
+                said.len() >= 5 && e.seen.is_some() && opener::distance(&read, &said) <= (said.len() / 6).max(1)
+            };
+            if let [one] = all(&off).as_slice() {
+                return Ok(*one);
+            }
             let word = name.trim().to_lowercase();
             let near = all(&|e| !word.is_empty() && e.name.to_lowercase().contains(&word));
             Err(match near.is_empty() {
@@ -108,16 +145,32 @@ fn find_named(elements: &[Element], number: Option<usize>, name: &str) -> Result
     }
 }
 
+/// Takes the number off everything its name is enough for. Models mix numbers
+/// up far more often than names, and take a number where they see one.
+fn number_only_where_needed(line: String, elements: &[Element]) -> String {
+    let start = line.len() - line.trim_start().len();
+    let Some((number, rest)) = line[start..].strip_prefix('#').and_then(|l| l.split_once(' ')) else { return line };
+    let Some(element) = number.parse::<usize>().ok().and_then(|n| elements.get(n - 1)) else { return line };
+    let pressed = element.is_button() || element.seen.is_some();
+    match pressed && find_named(elements, None, &element.name).is_ok() {
+        true => format!("{}{rest}", &line[..start]),
+        false => line,
+    }
+}
+
 /// What was seen last: the `#numbers` of a look hold until the next one.
 #[derive(Clone, Default)]
 struct Screen {
     window: Option<Window>,
     elements: Vec<Element>,
     field: String,
+    /// The window as it was then.
+    shot: Option<finder::Shot>,
 }
 
 pub struct Pilot {
     pub opener: Opener,
+    names: finder::Names,
     screen: Mutex<Screen>,
     /// One pair of hands: two chats must not act at the same time.
     hands: tokio::sync::Mutex<()>,
@@ -148,8 +201,11 @@ pub fn definitions() -> Vec<Value> {
         ),
         tool(
             LOOK,
-            "See what is on screen: the open windows, and the text and numbered controls (#1, #2 ...) of one of them. Without app it \
-             reads the window in front. The numbers are for act and hold until the next look.",
+            "See what is on screen: the open windows, and the text and controls of one of them. Press them by name; only what has no \
+             name of its own, and fields to type in, have a number (#1, #2 ...). Without app it \
+             reads the window in front. Works for any app: what the app does not tell by itself (games, players, drawing programs, \
+             remote screens) is read from its picture on this PC, text and icons with their exact place. The numbers are for act \
+             and hold until the next look.",
             json!({"app": {"type": "string", "description": "Optional: an app name or part of a window title"},
                    "find": {"type": "string", "description": "Optional: only what contains this text"}}),
             &[],
@@ -164,12 +220,16 @@ pub fn definitions() -> Vec<Value> {
              type #N \"text\" (put text in field N)\n\
              type \"text\" (type where the cursor is)\n\
              press enter, press ctrl+s, press alt+left (keys)\n\
+             point #N (rest the mouse on it without clicking, to learn what an icon without a name is)\n\
              scroll down 5, scroll up 5\n\
              window maximize|minimize|restore|close\n\
              wait 1000 (milliseconds)\n\
-             It stops at the first line that fails and returns the screen as it is then, with new numbers. Send only the lines you \
-             are sure of, then check the result.",
-            json!({"commands": {"type": "array", "items": {"type": "string"}}}),
+             Every call takes seconds, so give the whole way in one call: all steps you can foresee, in order, also those on menus and \
+             windows that only come up on the way, such as [\"press \\\"File\\\"\", \"press \\\"Save as\\\"\", \"type \\\"notes\\\"\", \
+             \"press enter\"]. Each name is looked for as the screen changes; numbers only hold until it does, so use names. It stops at \
+             the first line that fails and returns the screen as it is then, with new numbers.",
+            json!({"commands": {"type": "array", "items": {"type": "string"}},
+                   "app": {"type": "string", "description": "Optional: the app to use, if it is not the one you looked at last; it is brought to the front"}}),
             &["commands"],
         ),
     ]
@@ -178,6 +238,7 @@ pub fn definitions() -> Vec<Value> {
 #[derive(Debug, PartialEq)]
 enum Line {
     Press(usize),
+    Point(usize),
     /// By name, with a number if one was given. Becomes a `Press` before use.
     Named(Option<usize>, String),
     TypeIn(usize, String),
@@ -223,6 +284,7 @@ fn parse(line: &str) -> Result<Line, String> {
                 _ => Ok(Line::Named(None, text_of(rest))),
             },
         },
+        "point" | "hover" => number(rest.split_whitespace().next().unwrap_or_default()).map(Line::Point).ok_or_else(bad),
         "type" | "write" | "fill" => {
             let (first, more) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             match first.starts_with('#').then(|| number(first)).flatten() {
@@ -267,7 +329,7 @@ fn read(node: &Value, depth: usize, find: &str, elements: &mut Vec<Element>, lin
             if elements.len() >= MAX_ELEMENTS {
                 return;
             }
-            elements.push(Element { handle: handle.into(), role: role.into(), name: name.into(), secret, middle: middle(&node["bounds"]) });
+            elements.push(Element { handle: handle.into(), role: role.into(), name: name.into(), secret, middle: middle(&node["bounds"]), seen: None });
             line += &format!("#{} ", elements.len());
         }
         line += &format!("{role} \"{}\"", context::clip(name, 160));
@@ -284,6 +346,61 @@ fn read(node: &Value, depth: usize, find: &str, elements: &mut Vec<Element>, lin
     for child in node["children"].as_array().into_iter().flatten() {
         read(child, inner, find, elements, lines);
     }
+}
+
+/// Every named thing the app tells of, with its place and whether it is
+/// something to press.
+fn told(node: &Value, all: &mut Vec<(String, Option<Area>, bool)>) {
+    let text = |key: &str| node[key].as_str().unwrap_or_default();
+    let number = |key: &str| node["bounds"][key].as_f64().map(|n| n as i32);
+    let area = (|| Some((number("x")?, number("y")?, number("width")?, number("height")?)))();
+    let name = letters(&format!("{} {}", text("name"), text("value")));
+    if !name.is_empty() {
+        let press = ["button", "menuitem", "link", "tab", "checkbox", "radiobutton", "listitem", "treeitem", "combobox"].contains(&text("role"));
+        all.push((name, area, press && node["ref_id"].is_string()));
+    }
+    for child in node["children"].as_array().into_iter().flatten() {
+        told(child, all);
+    }
+}
+
+fn letters(text: &str) -> String {
+    text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Whether the app already told of something that is seen in the picture.
+fn is_told(thing: &Thing, all: &[(String, Option<Area>, bool)]) -> bool {
+    let name = letters(&thing.name);
+    let (_, _, w, h) = thing.area;
+    all.iter().any(|(told, area, press)| match (thing.kind, area) {
+        (Kind::Text, Some(area)) => told.contains(&name) && finder::inside(thing.area, *area) > 0.4,
+        (Kind::Text, None) => *told == name,
+        (Kind::Icon, Some(area)) => *press && finder::inside(thing.area, *area) > 0.7 && area.2 * area.3 <= (w * h * 14).max(60 * 60),
+        (Kind::Icon, None) => false,
+    })
+}
+
+/// Where in the window, in words.
+fn part_of(window: &Window, (x, y): (i32, i32)) -> String {
+    let [left, top, width, height] = window.bounds;
+    let third = |at: f64, size: f64| ((at * 3.0 / size.max(1.0)) as usize).min(2);
+    let across = ["left", "centre", "right"][third(f64::from(x) - left, width)];
+    let down = ["top", "middle", "bottom"][third(f64::from(y) - top, height)];
+    format!("{down} {across}")
+}
+
+/// The tip that came up by the mouse: text that was not there before.
+fn tip(before: &[String], after: &[String]) -> Option<String> {
+    let old: Vec<String> = before.iter().map(|l| letters(l)).collect();
+    let new = after.iter().find(|line| {
+        let now = letters(line);
+        // A clock or a counter nearby changes a little; a tip is all new.
+        let close = |o: &str| opener::distance(o, &now) * 3 <= now.len().max(o.len());
+        now.len() > 1 && !old.iter().any(|o| o.contains(&now) || (o.len() > 3 && now.contains(o.as_str())) || close(o))
+    })?;
+    // Without its shortcut: "Settings (Ctrl+,)".
+    let name = new.split(" (").next().unwrap_or(new).trim();
+    (2..=60).contains(&name.chars().count()).then(|| name.to_string())
 }
 
 fn within(window: &Window, (x, y): (i32, i32)) -> bool {
@@ -309,17 +426,40 @@ fn lines_of(commands: &Value) -> Vec<String> {
         .collect()
 }
 
+const MOVED: &str = "the window has moved since you looked";
+const GONE: &str = "is not at its place any more";
+const LATE: &str = "the app is slow to answer";
+
+/// Why there is no window to read or use, and what to do about it.
+fn nothing_in_front(windows: &[Window]) -> String {
+    let hidden: Vec<String> =
+        windows.iter().filter(|w| !place(w).is_ultron()).map(|w| format!("\"{}\" ({})", context::clip(&w.title, 70), w.app)).collect();
+    match hidden.is_empty() {
+        true => "no app is open besides Ultron; start one with open".into(),
+        false => format!(
+            "every window is minimized, so nothing is in front to read or press. Looking again without app gives the same. Give app with a part \
+             of the name of the one that is needed and it is brought up. Minimized: {}",
+            hidden.join(", ")
+        ),
+    }
+}
+
 fn place(window: &Window) -> Place {
     Place { app: window.app.clone(), title: window.title.clone() }
 }
 
 impl Default for Pilot {
     fn default() -> Self {
-        Self { opener: Opener::default(), screen: Mutex::default(), hands: tokio::sync::Mutex::new(()) }
+        Self::new(PathBuf::new())
     }
 }
 
 impl Pilot {
+    /// `names` is the file that keeps the icon names learned.
+    pub fn new(names: PathBuf) -> Self {
+        Self { opener: Opener::default(), names: finder::Names::new(names), screen: Mutex::default(), hands: tokio::sync::Mutex::new(()) }
+    }
+
     /// The window to use when none is named: the one in front or, if that is
     /// Ultron itself, the one behind it.
     fn current(&self, windows: &[Window]) -> Option<Window> {
@@ -342,13 +482,27 @@ impl Pilot {
 
     async fn look(&self, desktop: &Desktop, app: &str, find: &str) -> Result<String, String> {
         let target = match app.trim() {
-            "" => self.current(&desktop.windows().await?),
+            "" => {
+                let windows = desktop.windows().await?;
+                Some(self.current(&windows).ok_or_else(|| nothing_in_front(&windows))?)
+            }
             app => Some(self.named(desktop, app).await?),
         };
-        self.look_at(desktop, target, find).await
+        let seen = self.look_at(desktop, target.clone(), find).await?;
+        if find.trim().is_empty() || !self.screen.lock().unwrap().elements.is_empty() {
+            return Ok(seen);
+        }
+        // Better everything than a dead end: the name is often another one.
+        let all = self.look_at(desktop, target, "").await?;
+        Ok(format!("Nothing here contains \"{}\". This is everything:\n{all}", find.trim()))
     }
 
-    async fn look_at(&self, desktop: &Desktop, mut target: Option<Window>, find: &str) -> Result<String, String> {
+    async fn look_at(&self, desktop: &Desktop, target: Option<Window>, find: &str) -> Result<String, String> {
+        self.see(desktop, target, find, None).await
+    }
+
+    /// `patience` is how long to wait for the app's own list of controls.
+    async fn see(&self, desktop: &Desktop, mut target: Option<Window>, find: &str, patience: Option<Duration>) -> Result<String, String> {
         let windows = desktop.windows().await?;
         let mut out: Vec<String> = Vec::new();
         let list: Vec<String> = windows
@@ -362,10 +516,47 @@ impl Pilot {
             // Windows hides the controls of a minimized window.
             winctl::raise(&window.id).await?;
             tokio::time::sleep(Duration::from_millis(500)).await;
+            // It has a place on the screen again.
+            if let Some(now) = desktop.windows().await?.into_iter().find(|w| w.id == window.id) {
+                *window = now;
+            }
         }
-        let tree = desktop.tree(&window.id).await?;
+        // What the app tells and what its picture shows, at the same time.
+        let tree = async {
+            match patience {
+                Some(time) => tokio::time::timeout(time, desktop.tree(&window.id)).await.unwrap_or_else(|_| Err(LATE.into())),
+                None => desktop.tree(&window.id).await,
+            }
+        };
+        let (tree, seen) = tokio::join!(tree, finder::see(&window.id));
+        let late = tree.as_ref().is_err_and(|why| why == LATE);
+        // Without a picture there is only the app's own list, so wait after all.
+        let tree = if late && seen.is_err() { desktop.tree(&window.id).await } else { tree };
+        let tree = match (tree, &seen) {
+            (Ok(tree), _) => tree,
+            (Err(why), Err(_)) => return Err(why),
+            (Err(_), Ok(_)) => Value::Null,
+        };
+        let find = find.trim().to_lowercase();
         let (mut elements, mut lines) = (Vec::new(), Vec::new());
-        read(&tree, 0, &find.trim().to_lowercase(), &mut elements, &mut lines);
+        read(&tree, 0, &find, &mut elements, &mut lines);
+        let mut all = Vec::new();
+        told(&tree, &mut all);
+        let (mut things, shot) = seen.map_or_else(|_| Default::default(), |(things, shot)| (things, Some(shot)));
+        self.names.fill(&window.app, &mut things);
+        things.retain(|t| !is_told(t, &all) && (find.is_empty() || t.name.to_lowercase().contains(&find)));
+        let left_out = things.len().saturating_sub(MAX_SEEN);
+        things.truncate(MAX_SEEN);
+        let mut pictured = Vec::new();
+        for thing in things {
+            let (at, kind) = (thing.middle(), if thing.kind == Kind::Text { "text" } else { "icon" });
+            let name = if thing.name.is_empty() { "(no name)".into() } else { format!("\"{}\"", context::clip(&thing.name, 100)) };
+            elements.push(Element { handle: String::new(), role: kind.into(), name: thing.name.clone(), secret: false, middle: Some(at), seen: Some(thing) });
+            pictured.push(format!("#{} {kind} {name} {} at {},{}", elements.len(), part_of(window, at), at.0, at.1));
+        }
+        let mut lines: Vec<String> = lines.into_iter().map(|l| number_only_where_needed(l, &elements)).collect();
+        let pictured: Vec<String> = pictured.into_iter().map(|l| number_only_where_needed(l, &elements)).collect();
+        lines.retain(|l| !l.trim().is_empty());
         out.push(format!("Looking at: {} ({})", window.title, window.app));
         if BROWSERS.contains(&window.app.to_lowercase().as_str()) {
             out.push("This is the user's own browser. To work on a website (search, click, fill in, read) use the browser tool instead: it is faster and reads the whole page.".into());
@@ -379,10 +570,23 @@ impl Pilot {
             }
             out.push(line);
         }
+        if !pictured.is_empty() {
+            out.push("Also seen in its picture. press and type work on these too. Text is read from the picture, so a letter can be wrong (\"Hiah Scores\" is High Scores): take the one that is meant. Point at an icon without a name to learn what it is.".into());
+            out.extend(pictured);
+            if late {
+                out.push("(A quick look, from the picture alone. If you need the fields or a value that is not here, use look.)".into());
+            }
+            if left_out > 0 {
+                out.push(format!("... {left_out} more; use look with find to see the rest"));
+            }
+        }
+        if !elements.is_empty() {
+            out.push("(Next: one act with every step that is left, by name, such as [\"press \\\"A\\\"\", \"press \\\"B\\\"\", \"type \\\"text\\\"\"], also for what only comes up on the way.)".into());
+        }
         if elements.is_empty() {
             out.push("No controls can be read here. Keys and scrolling still work.".into());
         }
-        *self.screen.lock().unwrap() = Screen { window: Some(window.clone()), elements, field: String::new() };
+        *self.screen.lock().unwrap() = Screen { window: Some(window.clone()), elements, field: String::new(), shot };
         Ok(out.join("\n"))
     }
 
@@ -478,18 +682,70 @@ impl Pilot {
     }
 
     async fn press_once(&self, desktop: &Desktop, window: &Window, element: &Element) -> Result<(), String> {
-        winctl::raise(&window.id).await?;
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let windows = desktop.windows().await?;
+        let mut windows = desktop.windows().await?;
+        if !windows.iter().any(|w| w.front && w.id == window.id) {
+            winctl::raise(&window.id).await?;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            windows = desktop.windows().await?;
+        }
         let now = windows.iter().find(|w| w.id == window.id).ok_or("that window is closed now")?;
         // Moved or restored since the look: the point is on something else now.
         if now.bounds.iter().zip(window.bounds).any(|(a, b)| (a - b).abs() >= 3.0) {
-            return Err("the window has moved since you looked; use the new numbers below".into());
+            return Err(format!("{MOVED}; use what is below now"));
         }
-        if let Some((x, y)) = element.middle.filter(|at| within(window, *at)) {
-            return winctl::click(x, y).await;
+        // What is seen can be in a menu that reaches past the window.
+        let Some((x, y)) = element.middle.filter(|at| element.seen.is_some() || within(window, *at)) else {
+            return desktop.press(&element.handle).await.map_err(|why| {
+                format!("{} is out of view or cannot be clicked now ({why}); scroll to it or look again", element.label())
+            });
+        };
+        // The app does not tell when something seen has moved or gone.
+        if let Some(seen) = &element.seen
+            && !finder::still_there(&window.id, seen).await
+        {
+            return Err(format!("{} {GONE}", element.label()));
         }
-        desktop.press(&element.handle).await.map_err(|why| format!("{} is out of view or cannot be clicked now ({why}); scroll to it or look again", element.label()))
+        winctl::click(x, y).await
+    }
+
+    /// Rests the mouse on an icon and reads the tip that comes up. Its name is
+    /// kept, so the icon is known from then on.
+    async fn learn(&self, vision: &crate::vision::Vision, window: &Window, n: usize) -> Option<String> {
+        let element = self.element(n).ok()?;
+        let seen = element.seen.as_ref().filter(|s| s.kind == Kind::Icon)?;
+        let (x, y) = element.middle.filter(|at| within(window, *at))?;
+        winctl::raise(&window.id).await.ok()?;
+        let around = |frame: &crate::vision::Frame| {
+            let (w, h) = (440.min(frame.width), 170.min(frame.height));
+            let left = (x - w as i32 / 2).clamp(0, (frame.width - w) as i32) as u32;
+            let top = (y - h as i32 / 2).clamp(0, (frame.height - h) as i32) as u32;
+            (x < frame.width as i32 && y < frame.height as i32 && x >= 0 && y >= 0).then_some((left, top, w, h))
+        };
+        let read = async || {
+            let frame = vision.latest().await?;
+            let area = around(&frame)?;
+            tokio::task::spawn_blocking(move || crate::screencheck::read(&frame, Some(area)).ok()).await.ok()?
+        };
+        let before = read().await?;
+        if !winctl::glide(x, y).await {
+            return None;
+        }
+        // Tips take between half a second and a second and a half to show.
+        let mut last = None;
+        for _ in 0..8 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // The same twice, as it may still be fading in.
+            let now = tip(&before, &read().await?);
+            if let Some(name) = now.clone().filter(|_| now == last) {
+                self.names.learn(&window.app, &name, &seen.look);
+                if let Some(element) = self.screen.lock().unwrap().elements.get_mut(n - 1) {
+                    element.name = name.clone();
+                }
+                return Some(name);
+            }
+            last = now;
+        }
+        None
     }
 
     fn element(&self, n: usize) -> Result<Element, String> {
@@ -501,8 +757,16 @@ impl Pilot {
     /// button is judged by what it really says.
     fn resolve(&self, line: Line) -> Result<Line, String> {
         let Line::Named(number, name) = line else { return Ok(line) };
-        match find_named(&self.screen.lock().unwrap().elements, number, &name) {
-            Ok(n) => Ok(Line::Press(n)),
+        let mut screen = self.screen.lock().unwrap();
+        match find_named(&screen.elements, number, &name) {
+            Ok(n) => {
+                // Misread or not, a button meant as "Delete" is judged as one.
+                let element = &mut screen.elements[n - 1];
+                if element.seen.is_some() && gate::press(&element.name) == Verdict::Allow && gate::press(&name) != Verdict::Allow {
+                    element.name = name;
+                }
+                Ok(Line::Press(n))
+            }
             // press "ctrl+s": quoted, but keys after all.
             Err(why) => keys_of(&name).filter(|_| number.is_none()).map(Line::Keys).ok_or(why),
         }
@@ -514,6 +778,9 @@ impl Pilot {
             Line::Named(_, name) => return Err(format!("\"{name}\" has not been looked up")),
             Line::Press(n) => {
                 let element = self.element(*n)?;
+                if element.is_unknown() {
+                    return Ok((Verdict::Ask("This icon has no name, so Ultron cannot tell what it does"), format!("press {}", element.label())));
+                }
                 (gate::press(&element.name), format!("press {}", element.label()))
             }
             Line::TypeIn(n, text) => {
@@ -527,7 +794,7 @@ impl Pilot {
             Line::Type(text) => (gate::write(here, &field, text), format!("type: {text}")),
             Line::Keys(keys) => (gate::keys(here, keys, &field), format!("press {keys}")),
             Line::Window(what) if what == "close" => (Verdict::Ask("This closes the window"), "close the window".into()),
-            Line::Scroll(_) | Line::Window(_) | Line::Wait(_) => (Verdict::Allow, String::new()),
+            Line::Point(_) | Line::Scroll(_) | Line::Window(_) | Line::Wait(_) => (Verdict::Allow, String::new()),
         })
     }
 
@@ -537,6 +804,11 @@ impl Pilot {
             Line::Press(n) => {
                 let element = self.element(*n)?;
                 self.press(desktop, window, &element).await
+            }
+            Line::Point(n) => {
+                let element = self.element(*n)?;
+                self.point(desktop, window, &element).await;
+                Ok(())
             }
             Line::TypeIn(n, text) => {
                 let element = self.element(*n)?;
@@ -576,17 +848,92 @@ impl Pilot {
         }
     }
 
-    async fn act(&self, app: &App, session: &str, commands: &[String]) -> Result<String, String> {
+    /// Whether little can be read here, so a picture of it would help a model.
+    pub fn is_sparse(&self) -> bool {
+        self.screen.lock().unwrap().elements.iter().filter(|e| !e.name.is_empty()).count() < 6
+    }
+
+    /// Makes sure that a line after the first means what it meant when it was
+    /// written: earlier lines have changed the screen. True once there is a new
+    /// list, from which on the old numbers mean nothing.
+    async fn keep_up(&self, desktop: &Desktop, line: &Line, window: &mut Window, before: &[Window], renewed: &mut bool) -> Result<(), String> {
+        const OLD: &str = "the screen has changed, so that number means something else now; use the name, or the new numbers below";
+        let wanted = match line {
+            Line::Named(_, name) => Some(name.clone()),
+            Line::Press(_) | Line::Point(_) | Line::TypeIn(..) => None,
+            Line::Type(_) | Line::Keys(_) => {
+                // They go to a window of the app that the last line opened.
+                finder::settle(&window.id, Duration::from_millis(700)).await;
+                let now = desktop.windows().await?;
+                if let Some(new) = self.after(window, before, &now).filter(|w| w.id != window.id) {
+                    *window = new;
+                    self.see(desktop, Some(window.clone()), "", Some(PATIENCE)).await?;
+                    *renewed = true;
+                }
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        if wanted.is_none() && *renewed {
+            return Err(OLD.into());
+        }
+        let started = tokio::time::Instant::now();
+        loop {
+            let (at, shot) = {
+                let screen = self.screen.lock().unwrap();
+                let n = match line {
+                    Line::Named(number, name) => find_named(&screen.elements, number.filter(|_| !*renewed), name).ok(),
+                    Line::Press(n) | Line::Point(n) | Line::TypeIn(n, _) => Some(*n),
+                    _ => None,
+                };
+                let element = n.and_then(|n| screen.elements.get(n - 1));
+                if element.is_some_and(|e| e.middle.is_none()) {
+                    return Ok(()); // Out of view: Windows presses it itself.
+                }
+                (element.and_then(|e| e.middle), screen.shot.clone())
+            };
+            if let (Some(at), Some(shot)) = (at, shot)
+                && finder::unchanged(&window.id, &shot, at).await
+            {
+                return Ok(());
+            }
+            let Some(name) = &wanted else { return Err(OLD.into()) };
+            if started.elapsed() >= COMES_UP {
+                // Says what is there instead.
+                return find_named(&self.screen.lock().unwrap().elements, None, name).map(|_| ());
+            }
+            finder::settle(&window.id, Duration::from_millis(700)).await;
+            let now = desktop.windows().await?;
+            // A menu or dialog of the app is a window of its own.
+            *window = self.after(window, before, &now).ok_or("that window is closed now")?;
+            self.see(desktop, Some(window.clone()), "", Some(PATIENCE)).await?;
+            *renewed = true;
+            if find_named(&self.screen.lock().unwrap().elements, None, name).is_ok() {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    async fn act(&self, app: &App, session: &str, named: &str, commands: &[String]) -> Result<String, String> {
         if commands.is_empty() {
             return Err("give at least one command line".into());
+        }
+        if !named.trim().is_empty() {
+            let window = self.named(&app.desktop, named).await?;
+            let last = self.screen.lock().unwrap().window.as_ref().map(|w| w.id.clone());
+            if window.minimized || last.as_ref() != Some(&window.id) {
+                // Names and numbers must come from this window, not the last one.
+                self.look_at(&app.desktop, Some(window), "").await?;
+            }
         }
         let windows = app.desktop.windows().await?;
         let window = {
             let last = self.screen.lock().unwrap().window.clone();
             last.and_then(|l| windows.iter().find(|w| w.id == l.id).cloned()).or_else(|| self.current(&windows))
         };
-        let window = window.ok_or("no window is open to act on; use open first")?;
-        let here = place(&window);
+        let mut window = window.ok_or_else(|| nothing_in_front(&windows))?;
+        let mut here = place(&window);
         if here.is_ultron() {
             return Err("Ultron does not operate its own window".into());
         }
@@ -596,12 +943,32 @@ impl Pilot {
             return Err(format!("the window shows something else now (\"{}\"); look again before acting", window.title));
         }
         let mut done: Vec<String> = Vec::new();
-        for text in commands.iter().take(MAX_LINES) {
+        let mut renewed = false;
+        for (at, text) in commands.iter().take(MAX_LINES).enumerate() {
             let result = async {
                 if crate::takeover::stopped() {
                     return Err(crate::takeover::STOPPED.to_string());
                 }
-                let line = self.resolve(parse(text)?)?;
+                let mut line = parse(text)?;
+                if at > 0 {
+                    self.keep_up(&app.desktop, &line, &mut window, &windows, &mut renewed).await?;
+                    here = place(&window);
+                    if let (Line::Named(number, _), true) = (&mut line, renewed) {
+                        *number = None;
+                    }
+                }
+                let name = if let Line::Named(_, name) = &line { Some(name.clone()) } else { None };
+                let line = self.resolve(line)?;
+                let mut said = String::new();
+                if let Line::Press(n) | Line::Point(n) = line
+                    && self.element(n)?.is_unknown()
+                {
+                    self.may_type(&app.desktop, &window).await?;
+                    said = match self.learn(&app.vision, &window, n).await {
+                        Some(name) => format!(" (this icon is \"{name}\")"),
+                        None => " (no tip came up, so its name is still not known)".into(),
+                    };
+                }
                 let (verdict, shown) = self.verdict(&line, &here)?;
                 if app.approvals.refused(session) && matches!(&line, Line::Keys(keys) if gate::presses_focus(keys)) {
                     return Err("the user said no; stop and tell them what was left undone".into());
@@ -620,25 +987,41 @@ impl Pilot {
                 if matches!(line, Line::Type(_) | Line::Keys(_) | Line::Scroll(_)) && !media {
                     self.may_type(&app.desktop, &window).await?;
                 }
-                self.run_line(&app.desktop, &line, &window).await
+                let done = self.run_line(&app.desktop, &line, &window).await;
+                // The window or the thing in it has moved: look, and once more.
+                if let (Err(why), Some(name)) = (&done, &name)
+                    && (why.starts_with(MOVED) || why.ends_with(GONE))
+                {
+                    let now = app.desktop.windows().await?;
+                    window = self.after(&window, &windows, &now).ok_or("that window is closed now")?;
+                    self.see(&app.desktop, Some(window.clone()), "", Some(PATIENCE)).await?;
+                    renewed = true;
+                    let line = self.resolve(Line::Named(None, name.clone()))?;
+                    // Judged above by this very name; what it is now must be no riskier.
+                    if !matches!(self.verdict(&line, &place(&window))?.0, Verdict::Allow) {
+                        return Err(why.clone());
+                    }
+                    return self.run_line(&app.desktop, &line, &window).await.map(|()| said);
+                }
+                done.map(|()| said)
             }
             .await;
             match result {
-                Ok(()) => done.push(format!("done: {text}")),
+                Ok(said) => done.push(format!("done: {text}{said}")),
                 Err(why) => {
                     done.push(format!("FAILED: {text}: {why}"));
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
         }
         if commands.len() > MAX_LINES {
             done.push(format!("Only the first {MAX_LINES} lines were run."));
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        finder::settle(&window.id, Duration::from_millis(900)).await;
         let after = app.desktop.windows().await.ok().and_then(|now| self.after(&window, &windows, &now));
         let Some(after) = after else { return Ok(format!("{}\n\nThat window is closed now.", done.join("\n"))) };
-        let now = self.look_at(&app.desktop, Some(after), "").await.unwrap_or_else(|e| format!("The screen could not be read: {e}"));
+        let now = self.see(&app.desktop, Some(after), "", Some(PATIENCE)).await.unwrap_or_else(|e| format!("The screen could not be read: {e}"));
         Ok(format!("{}\n\n{now}", done.join("\n")))
     }
 
@@ -651,7 +1034,7 @@ impl Pilot {
         match tool {
             LOOK => self.look(&app.desktop, &text("app"), &text("find")).await,
             ACT => {
-                self.act(app, session, &lines_of(&args["commands"])).await
+                self.act(app, session, &text("app"), &lines_of(&args["commands"])).await
             }
             _ => {
                 let what = text("what");
@@ -662,7 +1045,7 @@ impl Pilot {
                 let Some(window) = self.open(&app.desktop, &target).await? else {
                     return Err(format!("Windows was asked to open {}, but no window came up within 10 seconds", target.name()));
                 };
-                tokio::time::sleep(Duration::from_millis(900)).await;
+                finder::settle(&window.id, Duration::from_millis(2_500)).await;
                 // The title settles while the app loads.
                 let now = app.desktop.windows().await.unwrap_or_default().into_iter().find(|w| w.id == window.id);
                 let seen = self.look_at(&app.desktop, now.or(Some(window.clone())), "").await.unwrap_or_default();
@@ -732,7 +1115,7 @@ mod tests {
 
     #[test]
     fn never_presses_a_key_that_says_something_else() {
-        let key = |name: &str| Element { handle: String::new(), role: "button".into(), name: name.into(), secret: false, middle: None };
+        let key = |name: &str| Element { handle: String::new(), role: "button".into(), name: name.into(), secret: false, middle: None, seen: None };
         assert!(key("Seven").takes("7").is_ok() && key("OK").takes("ok").is_ok());
         assert!(key("Five").takes("7").unwrap_err().contains("button \"Five\""));
         assert!(key("Send").takes("hello").is_err() && key("Clear").takes("12").is_err());
@@ -740,7 +1123,7 @@ mod tests {
 
     #[test]
     fn finds_controls_by_name() {
-        let e = |role: &str, name: &str| Element { handle: String::new(), role: role.into(), name: name.into(), secret: false, middle: None };
+        let e = |role: &str, name: &str| Element { handle: String::new(), role: role.into(), name: name.into(), secret: false, middle: None, seen: None };
         let all = [e("button", "Five"), e("button", "Multiply by"), e("button", "Delete all"), e("text", "Save"), e("button", "Save..."),
             e("button", "Open"), e("button", "Open"), e("button", "Enter")];
         let find = |n, name: &str| find_named(&all, n, name);
@@ -844,5 +1227,107 @@ mod tests {
         let windows = [window("1", "ultron.exe", "Ultron", true), window("2", "Notepad.exe", "Untitled - Notepad", false)];
         assert_eq!(Pilot::default().current(&windows).unwrap().id, "2");
         assert!(Pilot::default().current(&windows[..1]).is_none());
+    }
+
+    #[test]
+    fn a_letter_misread_is_still_found_and_judged_as_meant() {
+        let e = |name: &str, seen: bool| Element {
+            handle: String::new(),
+            role: "text".into(),
+            name: name.into(),
+            secret: false,
+            middle: Some((5, 5)),
+            seen: seen.then(|| Thing { kind: Kind::Text, name: name.into(), area: (0, 0, 10, 10), look: Vec::new() }),
+        };
+        let pilot = Pilot::default();
+        pilot.screen.lock().unwrap().elements = vec![e("Hiah Scores", true), e("Delefe", true), e("Savings", false), e("Delete all", true)];
+        let press = |name: &str| pilot.resolve(Line::Named(None, name.into()));
+        assert_eq!(press("High Scores"), Ok(Line::Press(1)));
+        assert_eq!(press("Delete"), Ok(Line::Press(2)));
+        assert!(matches!(pilot.verdict(&Line::Press(2), &Place { app: "x".into(), title: "x".into() }), Ok((Verdict::Ask(_), _))));
+        assert!(press("Saving").is_err(), "what the app itself tells is never a letter off");
+    }
+
+    #[test]
+    fn gives_a_number_only_where_a_name_is_not_enough() {
+        let e = |role: &str, name: &str| Element { handle: String::new(), role: role.into(), name: name.into(), secret: false, middle: None, seen: None };
+        let all = [e("button", "Save"), e("button", "Open"), e("button", "Open"), e("textfield", "Name"), e("button", "")];
+        let shown = |line: &str| number_only_where_needed(line.into(), &all);
+        assert_eq!(shown("  #1 button \"Save\""), "  button \"Save\"");
+        assert_eq!(shown("#2 button \"Open\""), "#2 button \"Open\"");
+        assert_eq!(shown("#4 textfield \"Name\""), "#4 textfield \"Name\"");
+        assert_eq!(shown("#5 button \"\""), "#5 button \"\"");
+        assert_eq!(shown("text \"#1 fan\""), "text \"#1 fan\"");
+    }
+
+    #[test]
+    fn says_what_to_do_when_everything_is_minimized() {
+        let window = |app: &str, title: &str| Window { id: title.into(), app: app.into(), title: title.into(), minimized: true, ..Default::default() };
+        let windows = [window("ms-teams.exe", "Meeting | Microsoft Teams"), window("ultron.exe", "Ultron")];
+        assert!(Pilot::default().current(&windows).is_none());
+        let why = nothing_in_front(&windows);
+        assert!(why.contains("Microsoft Teams") && why.contains("app") && !why.contains("ultron.exe"), "{why}");
+        assert!(nothing_in_front(&windows[1..]).contains("open"));
+    }
+
+    #[test]
+    fn a_name_with_its_keys_is_found_without_them() {
+        assert!(called("Unmute (Ctrl+Shift+M)", "unmute"));
+        assert!(called("Mute mic (Ctrl + D)", "Mute mic"));
+        assert!(!called("Unmute (all people)", "unmute"));
+        assert!(!called("Unmute", "mute"));
+    }
+
+    #[test]
+    fn reads_only_the_new_text_as_the_tip() {
+        let lines = |all: &[&str]| all.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert_eq!(tip(&lines(&["File", "Edit"]), &lines(&["File", "Settings (Ctrl+,)", "Edit"])), Some("Settings".into()));
+        assert_eq!(tip(&lines(&["File", "Edit"]), &lines(&["File", "Edit"])), None);
+        let (clock, later) = (["Running the test 35m 37s"], ["Running the test 35m 41s"]);
+        assert_eq!(tip(&lines(&clock), &lines(&later)), None, "a counter is no tip");
+    }
+
+    /// Uses the real mouse on a window that draws its own buttons. Run with
+    /// `cargo test --release live_press -- --ignored --nocapture`, GAME set to
+    /// a part of its title.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_press() {
+        let desktop = Desktop::new("tools/agent-desktop.exe".into());
+        let names = std::env::temp_dir().join(format!("icons-{}.json", std::process::id()));
+        let (pilot, vision) = (Pilot::new(names.clone()), crate::vision::Vision::new());
+        let title = std::env::var("GAME").expect("GAME");
+        vision.latest().await;
+        let start = std::time::Instant::now();
+        println!("SEEN {}", pilot.look(&desktop, &title, "").await.unwrap());
+        println!("TIME look {:?}", start.elapsed());
+        let window = pilot.screen.lock().unwrap().window.clone().unwrap();
+        for line in ["press \"Start Game\"", "press \"High Scores\"", "press \"settings\"", "press \"volume\"", "press \"7\"", "press \"4\""] {
+            let start = std::time::Instant::now();
+            let step = pilot.resolve(parse(line).unwrap());
+            let done = match step {
+                Ok(step) => pilot.run_line(&desktop, &step, &window).await,
+                Err(why) => Err(why),
+            };
+            println!("DID {line}: {done:?} in {:?}", start.elapsed());
+        }
+        let unknown = pilot.screen.lock().unwrap().elements.iter().position(Element::is_unknown);
+        if let Some(at) = unknown {
+            let start = std::time::Instant::now();
+            let asked = pilot.verdict(&Line::Press(at + 1), &place(&window)).map(|v| matches!(v.0, Verdict::Ask(_)));
+            println!("UNKNOWN #{} asks first: {asked:?}; its tip: {:?} in {:?}", at + 1, pilot.learn(&vision, &window, at + 1).await, start.elapsed());
+            pilot.look(&desktop, &title, "").await.unwrap();
+            println!("KNOWN NOW {:?}", find_named(&pilot.screen.lock().unwrap().elements, None, "Magic wand"));
+        }
+        // Everything moves after the look: the old place must not be clicked.
+        let quit = pilot.resolve(parse("press \"Quit\"").unwrap()).unwrap();
+        winctl::raise(&window.id).await.unwrap();
+        winctl::run(&json!({"action": "press_keys", "keys": "m"})).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        println!("MOVED {:?}", pilot.run_line(&desktop, &quit, &window).await);
+        pilot.look(&desktop, &title, "").await.unwrap();
+        let quit = pilot.resolve(parse("press \"Quit\"").unwrap()).unwrap();
+        println!("AGAIN {:?}", pilot.run_line(&desktop, &quit, &window).await);
+        let _ = std::fs::remove_file(names);
     }
 }

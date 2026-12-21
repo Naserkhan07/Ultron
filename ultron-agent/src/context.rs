@@ -13,8 +13,9 @@ const TRIGGER: f64 = 0.8;
 const KEEP: f64 = 0.1;
 /// Tool results kept whole, counting from the newest.
 const RECENT_RESULTS: usize = 2;
-/// Screen captures kept in the request, counting from the newest.
-const RECENT_SCREENS: usize = 2;
+/// What is kept of an older list of a window: its numbers are void, and all of
+/// it would be read again by the model at every step.
+const OLD_LOOK_BYTES: usize = 500;
 const OLD_RESULT_BYTES: usize = 3_000;
 
 #[derive(Clone, Serialize, Deserialize, Debug, PartialEq)]
@@ -91,14 +92,14 @@ pub fn conversation(history: &[Value]) -> Vec<Value> {
     let results = history.iter().filter(|m| m["type"] == "plugin_call_output").count();
     let mut seen = 0;
     let mut messages: Vec<Value> = Vec::new();
-    // Only the newest screen captures are sent again: older ones cost a lot
-    // and show a screen that is gone.
-    let screens: Vec<usize> = history.iter().enumerate().filter(|(_, m)| is_screen_message(m)).map(|(i, _)| i).collect();
-    let stale: Vec<usize> = screens[..screens.len().saturating_sub(RECENT_SCREENS)].to_vec();
+    // A screen capture is sent once, for the step it was taken for. Later it
+    // shows a screen that is gone, and any picture in the request leaves only
+    // the few models that see, which are slower and more often used up.
+    let answered = history.iter().rposition(|m| m["role"] == "assistant");
     for (at, item) in history.iter().enumerate() {
         let data = &item["content"][0]["data"];
         match item["type"].as_str() {
-            Some("message") => messages.push(json!({"role": item["role"], "content": content(item, !stale.contains(&at))})),
+            Some("message") => messages.push(json!({"role": item["role"], "content": content(item, !is_screen_message(item) || answered.is_none_or(|last| at > last))})),
             Some("plugin_call") => {
                 let mut call = json!({"id": data["call_id"], "type": "function",
                     "function": {"name": data["name"], "arguments": data["arguments"]}});
@@ -117,7 +118,10 @@ pub fn conversation(history: &[Value]) -> Vec<Value> {
             Some("plugin_call_output") => {
                 seen += 1;
                 let mut output = data["output"].as_str().unwrap_or_default().to_string();
-                if seen + RECENT_RESULTS <= results && output.len() > OLD_RESULT_BYTES {
+                let is_look = data["name"].as_str().is_some_and(crate::pilot::is_pilot_tool);
+                if is_look && seen < results && output.len() > OLD_LOOK_BYTES {
+                    output = format!("{}\n[the rest of this older look is left out; the newest one counts]", clip(&output, OLD_LOOK_BYTES));
+                } else if seen + RECENT_RESULTS <= results && output.len() > OLD_RESULT_BYTES {
                     output = format!("{}\n[older output trimmed]", clip(&output, OLD_RESULT_BYTES));
                 }
                 messages.push(json!({"role": "tool", "tool_call_id": data["call_id"], "content": output}));

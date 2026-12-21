@@ -570,6 +570,8 @@ async fn converse(
     } else {
         compact(app, &turn.chat_id, &history, &system, overhead).await
     };
+    let mut repeats = Repeats::default();
+    let mut stuck = false;
     for step in 0.. {
         let limit = if app.vision.is_live(&turn.session_id) { LIVE_STEPS } else { MAX_STEPS };
         if step >= limit {
@@ -577,6 +579,7 @@ async fn converse(
         }
         let mut calls = Vec::new();
         let started = output.len();
+        let asked = Instant::now();
         let request = context::request(&system, &history, summary.as_ref());
         let pictures = media::has_pictures(&request);
         // Goes on with the next model where one fails, also in mid-sentence.
@@ -584,15 +587,14 @@ async fn converse(
         let mut last = None;
         let mut written = String::new();
         loop {
-            let Some(entry) = app.lineup.next(&tried, pictures, &app.thinking) else {
-                anyhow::bail!(app.lineup.excuse(last.as_ref()));
+            let offered = if stuck { &Value::Null } else { &definitions };
+            let (slot, begun) = match first_to_begin(app, &mut tried, pictures, &request, &written, offered).await {
+                Ok(first) => first,
+                Err(failure) => anyhow::bail!(app.lineup.excuse(failure.as_ref().or(last.as_ref()))),
             };
-            let mut request = request.clone();
-            media::inline(&mut request, entry.sees).await;
-            go_on(&mut request, &written);
             let before = written.len();
             calls.clear();
-            let answer = stream_model(app, &entry.slot, request, &definitions, &mut calls, |kind, delta| {
+            let answer = stream_model(app, begun, &mut calls, |kind, delta| {
                 if kind == "message" {
                     written.push_str(delta);
                 }
@@ -610,14 +612,13 @@ async fn converse(
                 Ok(()) => break,
                 Err(failure) => failure,
             };
-            app.lineup.failed(&entry.slot, &failure);
-            tried.push(entry.slot);
+            app.lineup.failed(&slot, &failure);
             last = Some(failure);
         }
         if let Some(block) = open.take() {
             output.push(block.close(run));
         }
-        if calls.is_empty() {
+        if calls.is_empty() || stuck {
             return Ok(());
         }
 
@@ -633,34 +634,85 @@ async fn converse(
         for call in &calls {
             output.push(tool_request(run, info, output.len(), call));
         }
+        let answered = Instant::now();
         let mut screens = Vec::new();
         for call in &calls {
-            let result = perform(app, turn, &outside, call).await.map(|text| {
+            let mut result = perform(app, turn, &outside, call).await.map(|text| {
                 let (text, screen) = vision::split(&text);
                 screens.extend(screen);
                 text
             });
+            // Waiting is meant to give the same until something happens.
+            if call.name != screencheck::WATCH {
+                stuck |= repeats.note(&call.name, &mut result);
+            }
             output.push(tool_result(run, info, output.len(), call, result));
         }
         // Live: a fresh look at the screen after every step, controls and picture
         // together (the controls from Windows, the picture from the capture).
         if app.vision.is_live(&turn.session_id) && !crate::takeover::stopped() && calls.iter().any(|c| c.name != vision::LIVE) {
-            let controls = app.pilot.run(app, &turn.session_id, pilot::LOOK, &json!({})).await.unwrap_or_else(|e| e);
-            let shot = app.vision.run(app, &json!({})).await.unwrap_or_else(|e| e);
-            let (said, picture) = vision::split(&shot);
-            screens.extend(picture);
-            let text = format!("(Live: the screen after your last step.)\n{}\n{said}", context::clip(&controls, 3_500));
-            output.push(screen_message(info, output.len(), &text, screens.pop()));
+            // These return the screen themselves; a second look only takes time.
+            let mut text = String::new();
+            if !calls.iter().any(|c| pilot::is_pilot_tool(&c.name)) {
+                let controls = app.pilot.run(app, &turn.session_id, pilot::LOOK, &json!({})).await.unwrap_or_else(|e| e);
+                text.push_str(context::clip(&controls, 3_500));
+            }
+            // A picture needs a model that sees, so only where the list says little.
+            if screens.is_empty() && app.pilot.is_sparse() {
+                let (said, picture) = vision::split(&app.vision.run(app, &json!({})).await.unwrap_or_else(|e| e));
+                screens.extend(picture);
+                text = format!("{text}\n{said}");
+            }
+            if !text.is_empty() {
+                output.push(screen_message(info, output.len(), &format!("(Live: the screen after your last step.)\n{}", text.trim()), screens.pop()));
+            }
         }
         // A model sees a picture only in a user message, after all tool results.
         for path in screens {
             output.push(screen_message(info, output.len(), "(The screen capture from the see tool above.)", Some(path)));
         }
+        // Where the time goes, for looking into a slow answer. No content.
+        println!(
+            "step {}: model {:.1}s ({} asked), {} {:.1}s",
+            step + 1,
+            (answered - asked).as_secs_f32(),
+            tried.len(),
+            calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" "),
+            answered.elapsed().as_secs_f32(),
+        );
         // Save now so that actions already taken survive a crash.
         save(app, &turn.chat_id, output);
         history.extend_from_slice(&output[started..]);
     }
     anyhow::bail!("stopped after too many rounds of tool calls")
+}
+
+/// Weak models ask for the same thing again and again. What each tool said is
+/// counted, and a tool that keeps saying the same gets no more chances.
+#[derive(Default)]
+struct Repeats(std::collections::HashMap<(String, String), usize>);
+
+impl Repeats {
+    /// After this many times the model has to answer without tools.
+    const MOST: usize = 4;
+
+    /// Adds a remark to a result that was given before. True when it is enough.
+    fn note(&mut self, tool: &str, result: &mut Result<String, String>) -> bool {
+        let (Ok(text) | Err(text)) = result;
+        let times = self.0.entry((tool.to_string(), text.clone())).or_default();
+        *times += 1;
+        match *times {
+            1 => false,
+            n if n < Self::MOST => {
+                text.push_str("\n\n(This is exactly what you got before. Asking again will not change it: do something else, or tell the user what is in the way.)");
+                false
+            }
+            _ => {
+                text.push_str("\n\n(The same once more, so the tools are off now. Tell the user in a sentence or two what you tried, what is in the way, and what they can do.)");
+                true
+            }
+        }
+    }
 }
 
 /// Has the next model continue an answer that broke off.
@@ -733,28 +785,128 @@ async fn summarise(app: &App, transcript: &str) -> anyhow::Result<String> {
 
 /// How long a model may stay silent before the next one is asked.
 const SILENCE: Duration = Duration::from_secs(12);
+/// How long it may take to begin.
+const FIRST: Duration = Duration::from_secs(9);
+/// A free model that is well begins within two seconds. After this long the
+/// next one is asked as well, and the first to begin gives the answer.
+const IMPATIENT: Duration = Duration::from_millis(2_500);
+const AT_ONCE: usize = 3;
 
-async fn stream_model(
-    app: &App,
-    slot: &ModelSlot,
-    messages: Vec<Value>,
-    definitions: &Value,
-    calls: &mut Vec<(u64, ToolCall)>,
-    mut emit: impl FnMut(&'static str, &str),
-) -> Result<(), Failure> {
+/// An answer that has begun: what came so far, and the rest of it.
+struct Begun {
+    protocol: Protocol,
+    chunks: Vec<Vec<u8>>,
+    rest: std::pin::Pin<Box<dyn futures_util::Stream<Item = reqwest::Result<Vec<u8>>> + Send>>,
+}
+
+/// Asks one model and waits until its answer begins.
+async fn begin(app: &App, slot: &ModelSlot, messages: Vec<Value>, definitions: &Value) -> Result<Begun, Failure> {
     let endpoint = app.providers.endpoint_for(slot).map_err(|e| Failure::new(e.to_string()))?;
     let mut body = json!({"model": slot.model, "messages": messages, "stream": true});
     if definitions.as_array().is_some_and(|d| !d.is_empty()) {
         body["tools"] = definitions.clone();
     }
+    let response = thinking::send(app, slot, body).await?;
+    let mut begun = Begun { protocol: endpoint.protocol, chunks: Vec::new(), rest: Box::pin(response.bytes_stream().map(|c| c.map(|c| c.to_vec()))) };
+    // Some send the headers at once and then nothing for a long time.
+    let mut lines = SseLines::default();
+    while let Some(chunk) = begun.rest.next().await {
+        let chunk = chunk?;
+        let said = lines.feed(&chunk).into_iter().any(|data| data == "[DONE]" || says_something(&data));
+        begun.chunks.push(chunk);
+        if said {
+            break;
+        }
+    }
+    Ok(begun)
+}
+
+/// Whether a piece of a stream holds more than an empty beginning.
+fn says_something(data: &str) -> bool {
+    fn any(value: &Value) -> bool {
+        match value {
+            Value::Object(parts) => parts.iter().any(|(key, v)| match key.as_str() {
+                "content" | "text" | "reasoning" | "reasoning_content" | "thinking" | "partial_json" => v.as_str().is_some_and(|t| !t.is_empty()) || any(v),
+                "tool_calls" | "functionCall" | "tool_use" => !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()),
+                "finish_reason" | "stop_reason" | "finishReason" | "error" => !v.is_null(),
+                _ => any(v),
+            }),
+            Value::Array(parts) => parts.iter().any(any),
+            _ => false,
+        }
+    }
+    serde_json::from_str::<Value>(data).is_ok_and(|v| any(&v))
+}
+
+/// Goes down the line until a model begins to answer. One that is silent is
+/// not waited for: the next is asked beside it. `tried` gets all that were
+/// asked. The error is the last failure, if there was any.
+async fn first_to_begin(
+    app: &App,
+    tried: &mut Vec<ModelSlot>,
+    pictures: bool,
+    request: &[Value],
+    written: &str,
+    definitions: &Value,
+) -> Result<(ModelSlot, Begun), Option<Failure>> {
+    let mut asked: futures_util::stream::FuturesUnordered<futures_util::future::BoxFuture<(ModelSlot, Result<Begun, Failure>)>> = Default::default();
+    let mut waiting: Vec<ModelSlot> = Vec::new();
+    let (mut last, mut more) = (None, true);
+    loop {
+        if more && asked.len() < AT_ONCE {
+            match app.lineup.next(tried, pictures, &app.thinking) {
+                Some(entry) => {
+                    let mut messages = request.to_vec();
+                    media::inline(&mut messages, entry.sees).await;
+                    go_on(&mut messages, written);
+                    tried.push(entry.slot.clone());
+                    waiting.push(entry.slot.clone());
+                    asked.push(Box::pin(async move {
+                        let begun = tokio::time::timeout(FIRST, begin(app, &entry.slot, messages, definitions)).await;
+                        (entry.slot, begun.unwrap_or_else(|_| Err(Failure::new(lineup::SLOW))))
+                    }));
+                }
+                None if asked.is_empty() => return Err(last),
+                None => {}
+            }
+        }
+        tokio::select! {
+            Some((slot, begun)) = asked.next() => {
+                waiting.retain(|s| *s != slot);
+                match begun {
+                    Ok(begun) => {
+                        // Those asked earlier and still silent are slow today.
+                        let earlier = tried.iter().position(|s| *s == slot).unwrap_or(0);
+                        for slow in waiting.iter().filter(|s| tried.iter().position(|t| t == *s).is_some_and(|at| at < earlier)) {
+                            app.lineup.failed(slow, &Failure::new(lineup::SLOW));
+                        }
+                        return Ok((slot, begun));
+                    }
+                    Err(failure) => {
+                        app.lineup.failed(&slot, &failure);
+                        last = Some(failure);
+                        more = true;
+                    }
+                }
+            }
+            () = tokio::time::sleep(IMPATIENT), if asked.len() < AT_ONCE => more = true,
+        }
+    }
+}
+
+async fn stream_model(
+    app: &App,
+    begun: Begun,
+    calls: &mut Vec<(u64, ToolCall)>,
+    mut emit: impl FnMut(&'static str, &str),
+) -> Result<(), Failure> {
     let slow = |_| Failure::new(lineup::SLOW);
     let mut heard = Instant::now();
-    let response = tokio::time::timeout(SILENCE, thinking::send(app, slot, body)).await.map_err(slow)??;
-
-    let mut bytes = response.bytes_stream();
+    let protocol = begun.protocol;
+    let mut bytes = futures_util::stream::iter(begun.chunks.into_iter().map(Ok)).chain(begun.rest);
     let mut lines = SseLines::default();
     let mut cut_off = false;
-    let mut finished = endpoint.protocol != Protocol::OpenAi;
+    let mut finished = protocol != Protocol::OpenAi;
     'stream: while let Some(chunk) = tokio::time::timeout_at((heard + SILENCE).into(), bytes.next()).await.map_err(slow)? {
         for data in lines.feed(&chunk?) {
             if data == "[DONE]" {
@@ -762,7 +914,7 @@ async fn stream_model(
             }
             let Ok(value) = serde_json::from_str::<Value>(&data) else { continue };
             finished |= value["choices"][0]["finish_reason"].as_str().is_some_and(|why| !matches!(why, "length" | "error"));
-            let step = endpoint.protocol.step(value).map_err(Failure::new)?;
+            let step = protocol.step(value).map_err(Failure::new)?;
             if step.discard_calls {
                 calls.clear();
             }
@@ -822,6 +974,43 @@ impl SseLines {
 mod tests {
     use super::*;
     use crate::context::conversation;
+
+    #[test]
+    fn knows_an_answer_from_an_empty_beginning() {
+        for nothing in [
+            r#"{"choices":[{"delta":{"role":"assistant","content":""},"finish_reason":null}]}"#,
+            r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#,
+            r#"{"choices":[]}"#,
+            ": waiting",
+        ] {
+            assert!(!says_something(nothing), "{nothing}");
+        }
+        for something in [
+            r#"{"choices":[{"delta":{"content":"Hi"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning":"Hm"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}"#,
+            r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"Hi"}]}}]}"#,
+            r#"{"error":{"message":"busy"}}"#,
+        ] {
+            assert!(says_something(something), "{something}");
+        }
+    }
+
+    #[test]
+    fn stops_a_model_that_asks_the_same_again_and_again() {
+        let mut repeats = Repeats::default();
+        let mut ask = |tool: &str, said: &str| {
+            let mut result = Ok(said.to_string());
+            (repeats.note(tool, &mut result), result.unwrap().len() > said.len())
+        };
+        assert_eq!(ask("look", "nothing"), (false, false));
+        assert_eq!(ask("look", "a list"), (false, false), "something new");
+        assert_eq!(ask("look", "nothing"), (false, true));
+        assert_eq!(ask("look", "nothing"), (false, true));
+        assert_eq!(ask("open", "nothing"), (false, false), "another tool");
+        assert_eq!(ask("look", "nothing"), (true, true));
+    }
 
     #[test]
     fn collects_tool_calls_and_rebuilds_the_conversation() {

@@ -79,6 +79,36 @@ pub fn describe(frame: &Frame, change: &Change) -> String {
 /// The text in a part of the frame (all of it without an area), line by line,
 /// read by Windows' own OCR. Nothing leaves the PC.
 pub fn read(frame: &Frame, area: Option<(u32, u32, u32, u32)>) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    for line in recognise(frame, area)?.Lines().map_err(unreadable)? {
+        let text = line.Text().map_err(unreadable)?.to_string();
+        if !text.trim().is_empty() {
+            lines.push(text.trim().to_string());
+        }
+    }
+    Ok(lines)
+}
+
+/// Every word of every line, with its left, top, width and height.
+pub fn read_places(frame: &Frame) -> Result<Vec<Vec<(String, (i32, i32, i32, i32))>>, String> {
+    let mut lines = Vec::new();
+    for line in recognise(frame, None)?.Lines().map_err(unreadable)? {
+        let mut words = Vec::new();
+        for word in line.Words().map_err(unreadable)? {
+            let at = word.BoundingRect().map_err(unreadable)?;
+            let text = word.Text().map_err(unreadable)?.to_string();
+            words.push((text, (at.X as i32, at.Y as i32, at.Width.ceil() as i32, at.Height.ceil() as i32)));
+        }
+        lines.push(words);
+    }
+    Ok(lines)
+}
+
+fn unreadable(e: windows::core::Error) -> String {
+    format!("the text on screen cannot be read: {e}")
+}
+
+fn recognise(frame: &Frame, area: Option<(u32, u32, u32, u32)>) -> Result<windows::Media::Ocr::OcrResult, String> {
     use windows::{
         Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap},
         Media::Ocr::OcrEngine,
@@ -93,7 +123,7 @@ pub fn read(frame: &Frame, area: Option<(u32, u32, u32, u32)>) -> Result<Vec<Str
         let start = ((row * frame.width + x) * 4) as usize;
         bytes.extend_from_slice(&frame.bgra[start..start + (w * 4) as usize]);
     }
-    let failed = |e: windows::core::Error| format!("the text on screen cannot be read: {e}");
+    let failed = unreadable;
     // Windows unloads the OCR library once the last thread using COM is gone,
     // and tokio ends idle threads. The `windows` crate keeps a pointer into
     // that library, so the next reading would crash the whole agent.
@@ -108,15 +138,7 @@ pub fn read(frame: &Frame, area: Option<(u32, u32, u32, u32)>) -> Result<Vec<Str
     writer.WriteBytes(&bytes).map_err(failed)?;
     let buffer = writer.DetachBuffer().map_err(failed)?;
     let bitmap = SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, w as i32, h as i32).map_err(failed)?;
-    let result = engine.RecognizeAsync(&bitmap).map_err(failed)?.join().map_err(failed)?;
-    let mut lines = Vec::new();
-    for line in result.Lines().map_err(failed)? {
-        let text = line.Text().map_err(failed)?.to_string();
-        if !text.trim().is_empty() {
-            lines.push(text.trim().to_string());
-        }
-    }
-    Ok(lines)
+    engine.RecognizeAsync(&bitmap).map_err(failed)?.join().map_err(failed)
 }
 
 fn clipped(lines: &[String]) -> String {
@@ -160,8 +182,9 @@ impl Vision {
     pub async fn check(&self, before: Option<Arc<Frame>>) -> Option<String> {
         let before = before?;
         let mut last = None;
-        for _ in 0..2 {
-            tokio::time::sleep(Duration::from_millis(900)).await;
+        // The act has waited for the screen already, so mostly there is no wait.
+        for wait in [0, 350, 500] {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
             let now = self.latest().await?;
             let change = compare(&before, &now);
             let moved = change.percent >= NOISE;
