@@ -38,6 +38,8 @@ use crate::{
 const THREADS: i32 = 4;
 /// Fewer steps are faster, more sound smoother.
 const VOICE_STEPS: i32 = 2;
+/// Which of the ten voices in the model speaks: a man.
+const SPEAKER: i32 = 5;
 /// The recogniser is meant for short pieces.
 const PIECE_SECONDS: usize = 20;
 const MAX_SPOKEN: usize = 1_000;
@@ -277,6 +279,8 @@ impl Speech {
         // Something to open that nobody knows may be half a name.
         let whole = |text: &str| check(text) == Mending::Fine && read_all(text).is_some();
         let mut hindi = None;
+        // To finish a stream twice throws inside the library and ends Ultron.
+        let mut finished = false;
         if let Some(live) = self.live() {
             let stream = sentence.stream.get_or_insert_with(|| {
                 let stream = live.create_stream();
@@ -296,6 +300,7 @@ impl Speech {
             if end && hinglish::leaning(&text) >= 0 {
                 stream.accept_waveform(RATE as i32, &[0.0; RATE * 6 / 10]);
                 stream.input_finished();
+                finished = true;
                 text = read();
             }
             hindi = (hinglish::leaning(&text) > 0).then(|| hinglish::roman(&text));
@@ -325,8 +330,10 @@ impl Speech {
             Mending::Unsure => {
                 // The other recogniser heard it too, in its own way.
                 let second = self.live().zip(sentence.stream.as_ref()).map(|(live, stream)| {
-                    stream.accept_waveform(RATE as i32, &[0.0; RATE * 6 / 10]);
-                    stream.input_finished();
+                    if !finished {
+                        stream.accept_waveform(RATE as i32, &[0.0; RATE * 6 / 10]);
+                        stream.input_finished();
+                    }
                     while live.is_ready(stream) {
                         live.decode(stream);
                     }
@@ -346,7 +353,7 @@ impl Speech {
     /// `text` spoken, written to a WAV file.
     pub fn say(&self, text: &str, file: &Path) -> Result<(), &'static str> {
         let voice = self.voice().ok_or("text to speech is not installed")?;
-        let settings = GenerationConfig { num_steps: VOICE_STEPS, ..Default::default() };
+        let settings = GenerationConfig { num_steps: VOICE_STEPS, sid: SPEAKER, ..Default::default() };
         let audio = voice
             .generate_with_config(text, &settings, None::<fn(&[f32], f32) -> bool>)
             .ok_or("that could not be spoken")?;
@@ -485,6 +492,25 @@ mod tests {
         assert_eq!(found.iter().map(|p| p.len()).sum::<usize>(), samples.len());
         assert!(found.iter().all(|p| p.len() <= 2_000));
         assert!((1_700..1_800).contains(&found[0].len()), "{}", found[0].len());
+    }
+
+    /// How high each voice of the model speaks, to tell the men from the women.
+    #[test]
+    #[ignore]
+    fn measures_the_voices() {
+        let speech = Speech::new("models".into(), PathBuf::new());
+        let voice = speech.voice().unwrap();
+        for sid in 0..voice.num_speakers() {
+            let settings = GenerationConfig { num_steps: VOICE_STEPS, sid, ..Default::default() };
+            let audio = voice.generate_with_config("Hello, I am Ultron. I opened the calculator for you.", &settings, None::<fn(&[f32], f32) -> bool>).unwrap();
+            let rate = audio.sample_rate() as usize;
+            let mut tones: Vec<usize> = audio.samples().chunks_exact(rate / 20).filter(|c| c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32 > 0.002).map(|c| {
+                let like = |lag: usize| c.iter().zip(&c[lag..]).map(|(a, b)| a * b).sum::<f32>() / (c.len() - lag) as f32;
+                rate / (rate / 350..rate / 65).max_by(|a, b| like(*a).total_cmp(&like(*b))).unwrap()
+            }).collect();
+            tones.sort();
+            println!("voice {sid}: about {} Hz", tones[tones.len() / 2]);
+        }
     }
 
     /// What is heard in a folder of 16 kHz recordings, sent as the interface

@@ -971,11 +971,11 @@ impl Pilot {
                 if element.is_button() {
                     return Ok((Verdict::Allow, format!("press {}", element.label())));
                 }
-                let verdict = if element.secret { gate::write(here, "password", text) } else { gate::write(here, &element.name, text) };
+                let verdict = if element.secret { gate::write(here, "password") } else { gate::write(here, &element.name) };
                 (verdict, format!("type into {}: {text}", element.label()))
             }
-            Line::Type(text) => (gate::write(here, &field, text), format!("type: {text}")),
-            Line::Keys(keys) => (gate::keys(here, keys, &field), format!("press {keys}")),
+            Line::Type(text) => (gate::write(here, &field), format!("type: {text}")),
+            Line::Keys(keys) => (gate::keys(here, keys), format!("press {keys}")),
             Line::Point(_) | Line::Scroll(_) | Line::Window(_) | Line::Wait(_) => (Verdict::Allow, String::new()),
         })
     }
@@ -1459,6 +1459,7 @@ impl Pilot {
                 let window = self.current(&desktop.windows().await.ok()?).or_else(desktop_window)?;
                 let found = self.spoken(desktop, &window, &what).await;
                 // "Click on Brave" with no Brave in sight: the app is meant.
+                let what = if found.is_none() { self.opener.misheard(&what).unwrap_or(what) } else { what };
                 if found.is_none() && how != Click::Right && self.opener.knows(&what) {
                     let target = self.opener.find(&what).await.ok()?;
                     let result = self.open(desktop, &target).await.and_then(|w| opened(&target, w));

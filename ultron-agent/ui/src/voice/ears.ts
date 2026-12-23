@@ -71,6 +71,20 @@ async function read(id: string, frames: Float32Array[], end: boolean, pause = fa
   return { ...body, text: /[\p{L}\p{N}]/u.test(text) ? text : "" };
 }
 
+/** The agent was away for a moment and has forgotten the sentence: all of it again. */
+async function again(said: Float32Array[], error: Error): Promise<Read> {
+  // fetch gives a TypeError when nobody answers.
+  for (let i = 0; error instanceof TypeError && i < 10; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    try {
+      return await read(crypto.randomUUID(), said, true);
+    } catch (next) {
+      error = next as Error;
+    }
+  }
+  throw error;
+}
+
 type Microphone = { mute(): void; close(): void };
 
 /** The microphone, frame by frame. */
@@ -202,7 +216,7 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
     waiting++;
     order = order
       .then(() => before)
-      .then(() => read(name, said.slice(from), true))
+      .then(() => read(name, said.slice(from), true).catch((error) => again(said, error)))
       .then(
         ({ text, mine, whole = false }) => {
           waiting--;

@@ -22,7 +22,7 @@ const UNFINISHED_MS = 1500;
 const UNFINISHED =
   /(,|\b(and|or|but|so|because|then|if|when|while|that|which|to|of|for|from|with|in|on|at|by|the|a|an|my|your|is|are|was|like|also|about|um|uh|aur|ki|ke|ka|toh|lekin))[ .…]*$/i;
 /** Adding to a question this soon after it was sent makes it one question. */
-const ADD_MS = 6000;
+const ADD_MS = 3000;
 
 /** Two pieces of speech as one text. A pause in mid-sentence is heard as a full stop. */
 const joined = (before: string, text: string) => {
@@ -208,8 +208,12 @@ export function VoicePage({
       interrupt();
       collect(before);
     }
-    if (talking && wordsOf(text).length >= 2) interrupt();
-    else if (talking) return;
+    // Voices in the room, or Ultron's own from the loudspeaker, must not break
+    // off an answer. "Stop" does, and so does a whole new command.
+    if (talking) {
+      if (!whole || !finished) return;
+      interrupt();
+    }
     hold();
     if (!finished) return setLive(text);
     setLive("");

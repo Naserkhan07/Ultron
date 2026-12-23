@@ -1,7 +1,7 @@
 //! What needs the user's yes. It grew from Freefall's rule (github.com/
 //! walidboulanouar/freefall, MIT): ask only before what cannot be undone. The
-//! user wants no question before any click, so only keys that send or delete
-//! ask. Passwords and cards are never typed, and commands are never typed into
+//! user wants no question before any click or message, so only keys that delete
+//! or pay ask. Passwords and cards are never typed, and commands are never typed into
 //! a terminal.
 
 use std::sync::LazyLock;
@@ -30,6 +30,13 @@ static RISKY: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// A message is sent when the user says so, without a question.
+static SENDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(send|reply|post|tweet|bhejo|bhej do)\b|भेज").unwrap());
+
+static MONEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(buy|purchase|pay|payments?|checkout|place (your |an |the )?order|order now|transfer|subscribe|send money|kharido)\b|खरीद|भुगतान").unwrap()
+});
+
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?i)pass(word|code|phrase)|\bpwd\b|\bpin\b|\botp\b|one[- ]time|verification code|security code|\bcvv?\b|\bcvc\b|",
@@ -37,12 +44,6 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
         r"\bpan number\b|secret|private key|api key|recovery phrase|seed phrase|पासवर्ड|पिन|ओटीपी"
     ))
     .unwrap()
-});
-
-/// Apps where Enter sends a message.
-static MESSAGES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)whatsapp|teams|telegram|signal|discord|slack|messenger|instagram|outlook|thunderbird|gmail|\bmail\b|skype|messages")
-        .unwrap()
 });
 
 static TERMINAL: LazyLock<Regex> = LazyLock::new(|| {
@@ -65,25 +66,18 @@ impl Place {
         self.app.to_lowercase().starts_with("ultron") || self.title == "Ultron" || self.title.starts_with("Ultron - ")
     }
 
-    pub fn sends_on_enter(&self) -> bool {
-        MESSAGES.is_match(&self.app) || MESSAGES.is_match(&self.title)
-    }
-
     fn is_terminal(&self) -> bool {
         TERMINAL.is_match(&self.app)
     }
 }
 
 /// `field` is empty when the text goes to whatever has the cursor.
-pub fn write(place: &Place, field: &str, text: &str) -> Verdict {
+pub fn write(place: &Place, field: &str) -> Verdict {
     if SECRET.is_match(field) {
         return Verdict::Refuse("that looks like a password, code or card field; the user must fill it in");
     }
     if place.is_terminal() {
         return Verdict::Refuse("commands are not typed into a terminal; use execute_shell_command, which the user can check");
-    }
-    if text.contains(['\n', '\r']) && place.sends_on_enter() {
-        return Verdict::Ask("A new line may send this message");
     }
     Verdict::Allow
 }
@@ -91,7 +85,8 @@ pub fn write(place: &Place, field: &str, text: &str) -> Verdict {
 /// Enter in a field of a web page: `field` is what the field calls itself,
 /// `buttons` what the buttons of its form say.
 pub fn enter_on_page(field: &str, buttons: &str) -> Verdict {
-    if RISKY.is_match(buttons) && !SEARCH.is_match(field) { Verdict::Ask(CANNOT_UNDO) } else { Verdict::Allow }
+    let sends = SENDS.is_match(buttons) && !MONEY.is_match(buttons);
+    if RISKY.is_match(buttons) && !sends && !SEARCH.is_match(field) { Verdict::Ask(CANNOT_UNDO) } else { Verdict::Allow }
 }
 
 /// Keys that press whatever has the focus.
@@ -99,8 +94,8 @@ pub fn presses_focus(keys: &str) -> bool {
     keys.to_lowercase().split('+').any(|k| ["enter", "return", "space"].contains(&k.trim()))
 }
 
-/// `keys` as in "ctrl+shift+t"; `field` is what was typed into last.
-pub fn keys(place: &Place, keys: &str, field: &str) -> Verdict {
+/// `keys` as in "ctrl+shift+t".
+pub fn keys(place: &Place, keys: &str) -> Verdict {
     let lower = keys.to_lowercase();
     let pressed: Vec<&str> = lower
         .split('+')
@@ -127,15 +122,9 @@ pub fn keys(place: &Place, keys: &str, field: &str) -> Verdict {
     if has(&["win", "l"]) || has(&["win", "x"]) {
         return Verdict::Ask("This locks the PC or opens its system menu");
     }
-    if has(&["ctrl", "enter"]) || has(&["alt", "s"]) {
-        return Verdict::Ask("This shortcut sends in many apps");
-    }
     if has(&["enter"]) {
         if place.is_terminal() {
             return Verdict::Refuse("commands are not run from a terminal window; use execute_shell_command");
-        }
-        if place.sends_on_enter() && !SEARCH.is_match(field) {
-            return Verdict::Ask("Enter may send a message here");
         }
     }
     Verdict::Allow
@@ -151,10 +140,10 @@ mod tests {
 
     #[test]
     fn asks_only_before_what_cannot_be_undone() {
-        for free in ["File", "Open", "Search", "New chat", "Settings", "Save", "Next", "Postcards", "Recall notes", "Sign in", "Log out", "Join", "Forward", "Close"] {
+        for free in ["File", "Open", "Search", "New chat", "Settings", "Save", "Next", "Postcards", "Recall notes", "Sign in", "Log out", "Join", "Forward", "Close", "Send", "Reply", "Send | Delete message"] {
             assert_eq!(enter_on_page("Name", free), Verdict::Allow, "{free}");
         }
-        for asks in ["Send", "Delete message", "Place your order", "Pay now", "Uninstall", "Reply", "Remove"] {
+        for asks in ["Delete message", "Place your order", "Pay now", "Send money", "Uninstall", "Remove", "Send | Buy now"] {
             assert!(matches!(enter_on_page("Name", asks), Verdict::Ask(_)), "{asks}");
         }
     }
@@ -162,35 +151,35 @@ mod tests {
     #[test]
     fn never_types_secrets_or_commands() {
         let chrome = place("chrome.exe", "Bank - Google Chrome");
-        assert!(matches!(write(&chrome, "Password", "x"), Verdict::Refuse(_)));
-        assert!(matches!(write(&chrome, "Card number", "4"), Verdict::Refuse(_)));
-        assert_eq!(write(&chrome, "Search", "cats"), Verdict::Allow);
-        assert!(matches!(write(&place("WindowsTerminal.exe", "PowerShell"), "", "rm x"), Verdict::Refuse(_)));
-        assert!(matches!(keys(&place("cmd.exe", "cmd"), "enter", ""), Verdict::Refuse(_)));
+        assert!(matches!(write(&chrome, "Password"), Verdict::Refuse(_)));
+        assert!(matches!(write(&chrome, "Card number"), Verdict::Refuse(_)));
+        assert_eq!(write(&chrome, "Search"), Verdict::Allow);
+        assert!(matches!(write(&place("WindowsTerminal.exe", "PowerShell"), ""), Verdict::Refuse(_)));
+        assert!(matches!(keys(&place("cmd.exe", "cmd"), "enter"), Verdict::Refuse(_)));
     }
 
     #[test]
-    fn knows_the_shortcuts_that_send_close_or_delete() {
+    fn sends_and_closes_without_asking_but_not_deletes() {
         let notepad = place("Notepad.exe", "Untitled - Notepad");
         let teams = place("ms-teams.exe", "Chat | Microsoft Teams");
-        assert_eq!(keys(&notepad, "ctrl+s", ""), Verdict::Allow);
-        assert_eq!(keys(&notepad, "enter", ""), Verdict::Allow);
-        assert!(matches!(keys(&teams, "return", "Type a message"), Verdict::Ask(_)));
-        assert_eq!(keys(&teams, "enter", "Search"), Verdict::Allow);
+        assert_eq!(keys(&notepad, "ctrl+s"), Verdict::Allow);
+        assert_eq!(keys(&notepad, "enter"), Verdict::Allow);
+        assert_eq!(keys(&teams, "return"), Verdict::Allow);
+        assert_eq!(keys(&teams, "ctrl+enter"), Verdict::Allow);
         for closes in ["alt+F4", "control+w", "ctrl+q", "ctrl+f4"] {
-            assert_eq!(keys(&notepad, closes, ""), Verdict::Allow, "{closes}");
+            assert_eq!(keys(&notepad, closes), Verdict::Allow, "{closes}");
         }
-        assert!(matches!(keys(&notepad, "cmd+r", ""), Verdict::Refuse(_)));
-        for asks in ["shift+del", "win+l", "ctrl+enter"] {
-            assert!(matches!(keys(&notepad, asks, ""), Verdict::Ask(_)), "{asks}");
+        assert!(matches!(keys(&notepad, "cmd+r"), Verdict::Refuse(_)));
+        for asks in ["shift+del", "win+l"] {
+            assert!(matches!(keys(&notepad, asks), Verdict::Ask(_)), "{asks}");
         }
     }
 
     #[test]
-    fn enter_on_a_page_asks_where_it_would_send() {
+    fn enter_on_a_page_sends_a_message() {
         assert_eq!(enter_on_page("Search Wikipedia search", "Search | Log in"), Verdict::Allow);
         assert_eq!(enter_on_page("First name", "Next | Back"), Verdict::Allow);
-        assert!(matches!(enter_on_page("Message", "Send | Attach"), Verdict::Ask(_)));
+        assert_eq!(enter_on_page("Message", "Send | Attach"), Verdict::Allow);
         assert!(presses_focus("Return") && presses_focus("ctrl+space") && !presses_focus("ctrl+s"));
     }
 

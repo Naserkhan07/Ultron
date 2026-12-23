@@ -85,6 +85,11 @@ const DOCUMENTS: [&str; 26] = [
     "bmp", "mp3", "wav", "m4a", "mp4", "mkv", "mov", "avi", "zip",
 ];
 
+/// What speech recognition makes of names that are said often.
+const MISHEARD: [(&str, &[&str]); 2] = [
+    ("brave", &["brace", "braces", "braid", "braids", "braves", "bravo", "breve", "brief", "braze", "grave", "rave", "brave's", "brev", "bray"]),
+    ("microsoft edge", &["itch", "age", "hedge", "edges", "ledge"]),
+];
 const HELPERS: [&str; 6] = ["uninstall", "readme", "documentation", "website", "release notes", "help"];
 
 fn plain(text: &str) -> String {
@@ -180,6 +185,10 @@ pub fn distance(a: &str, b: &str) -> usize {
 /// The app meant by `wanted`: the best kind of match, then the shortest name.
 fn pick<'a>(apps: &'a [(String, String)], wanted: &str) -> Option<&'a (String, String)> {
     let wanted = plain(wanted);
+    let wanted = match wanted.strip_suffix(" browser") {
+        Some(name) if ["brave", "chrome", "edge", "firefox", "google chrome", "microsoft edge"].contains(&name) => name.to_string(),
+        _ => wanted,
+    };
     let wanted = ALSO.iter().find(|(said, _)| *said == wanted).map_or(wanted.as_str(), |(_, name)| *name).to_string();
     if wanted.is_empty() {
         return None;
@@ -288,6 +297,15 @@ impl Opener {
             .filter_map(|a| Some((a["Name"].as_str()?.trim().to_string(), a["AppID"].as_str()?.to_string())))
             .filter(|(name, id)| !name.is_empty() && !id.starts_with("http"))
             .collect();
+        let mut apps = apps;
+        // Some browsers are missing in that list.
+        for name in ["Google Chrome", "Brave", "Microsoft Edge", "Firefox"] {
+            if !apps.iter().any(|(app, _)| plain(app).starts_with(&plain(name)))
+                && let Some(path) = browser_program(name)
+            {
+                apps.push((name.into(), path.to_string_lossy().into_owned()));
+            }
+        }
         if !apps.is_empty() {
             *self.apps.lock().unwrap() = apps;
         }
@@ -303,9 +321,20 @@ impl Opener {
         link(name).is_some() || self.app(name).is_some() || SITES.iter().any(|(site, ..)| *site == said) || folder(&said).is_some()
     }
 
+    /// An installed app that is often heard as this: "brace" is Brave.
+    pub fn misheard(&self, heard: &str) -> Option<String> {
+        let said = plain(heard);
+        let said = said.strip_suffix(" browser").unwrap_or(&said);
+        let (name, _) = MISHEARD.iter().find(|(_, as_heard)| as_heard.contains(&said))?;
+        pick(&self.apps.lock().unwrap(), name).map(|(name, _)| name.clone())
+    }
+
     /// The app or site whose name sounds like what was heard: "gel glitter" is
     /// Calculator. None if nothing or more than one thing does.
     pub fn sounds_like(&self, heard: &str) -> Option<String> {
+        if let Some(meant) = self.misheard(heard) {
+            return Some(meant);
+        }
         let apps = self.apps.lock().unwrap();
         let mut names: Vec<(String, String)> = Vec::new();
         for (name, _) in apps.iter() {
@@ -417,6 +446,19 @@ mod tests {
         for nothing in ["gmail", "banana", "paint", "", "the discussion"] {
             assert_eq!(pick(&apps, nothing), None, "{nothing}");
         }
+    }
+
+    #[test]
+    fn knows_brave_when_it_is_misheard() {
+        let mut list = apps();
+        let opener = Opener { apps: Mutex::new(list.clone()) };
+        assert_eq!(opener.sounds_like("brace"), None, "only if it is installed");
+        list.push(("Brave".into(), r"C:\brave.exe".into()));
+        let opener = Opener { apps: Mutex::new(list) };
+        for heard in ["brace", "Grave", "braid browser"] {
+            assert_eq!(opener.sounds_like(heard).as_deref(), Some("Brave"), "{heard}");
+        }
+        assert!(opener.knows("brave browser") && opener.knows("Brave") && !opener.knows("brace"));
     }
 
     #[test]
