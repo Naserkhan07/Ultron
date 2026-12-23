@@ -57,9 +57,11 @@ function FreeAccounts() {
   const [editing, setEditing] = useState<string>();
   const [key, setKey] = useState("");
   const [account, setAccount] = useState("");
+  const [saving, setSaving] = useState(false);
   useEffect(() => void api<Account[]>("/free-accounts").then(setAccounts, () => {}), []);
 
   const save = async (id: string, api_key: string) => {
+    setSaving(true);
     try {
       setAccounts(await api<Account[]>(`/free-accounts/${id}`, "PUT", { api_key, account_id: account }));
       setEditing(undefined);
@@ -67,6 +69,8 @@ function FreeAccounts() {
       setAccount("");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
     }
   };
   const link = "text-muted-foreground hover:text-foreground cursor-pointer text-xs underline underline-offset-2 transition-colors";
@@ -111,12 +115,14 @@ function FreeAccounts() {
                 className="mt-2 flex flex-col gap-2"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  if (key.trim()) void save(a.id, key);
+                  if (key.trim() && !saving) void save(a.id, key);
                 }}
               >
-                <a href={a.key_page} target="_blank" rel="noreferrer" className={link}>
-                  1. Get your free key from {a.name}
-                </a>
+                {a.key_page ? (
+                  <a href={a.key_page} target="_blank" rel="noreferrer" className={link}>
+                    1. Get your free key from {a.name}
+                  </a>
+                ) : null}
                 {a.needs_account ? (
                   <input
                     value={account}
@@ -133,12 +139,12 @@ function FreeAccounts() {
                     autoFocus
                     value={key}
                     onChange={(event) => setKey(event.target.value)}
-                    placeholder="2. Paste it here"
+                    placeholder={a.key_page ? "2. Paste it here" : "Paste the key here"}
                     aria-label={`${a.name} key`}
                     className="border-foreground/15 focus-visible:border-foreground/40 rounded-control h-8 min-w-0 flex-1 border bg-transparent px-2 text-[13px] outline-none"
                   />
-                  <Button type="submit" size="sm" disabled={!key.trim()}>
-                    Save
+                  <Button type="submit" size="sm" disabled={saving || !key.trim()}>
+                    {saving ? "Checking…" : "Save"}
                   </Button>
                 </div>
               </form>

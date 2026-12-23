@@ -87,6 +87,32 @@ These are worked out step by step:
 - "Plan a small project to learn Rust, and ask the critic to review the plan."
 - "Ask three models which laptop is better for programming, and combine the answers."
 
+## Put the whole team on a goal
+
+Type `/team` and what you want, for example `/team Find the three best free video editors and make
+a comparison in Word`. Then:
+
+1. The **architect** splits the goal into at most six steps.
+2. A specialist does each step with its own tools. You see each one in the chat; click it to see
+   what it really did.
+3. The **critic** opens the result and checks it. If something is missing it is repaired and
+   checked once more.
+4. The **evolver** may suggest one lesson for next time. It is saved only if you say yes.
+
+| Who | What they can use |
+|---|---|
+| Researcher, trader, creator, marketer, sales | Web search, files, Word and PowerPoint |
+| Builder | The same, and commands, to run and test code |
+| Operator | Apps, websites, mouse and keyboard, files and commands |
+| Critic, memory | Reading only |
+| Architect, evolver, guardian | Advice only |
+
+- **You are still asked** before anything risky, and saying no or pressing Escape twice stops the team.
+- **The trader does not trade** and sales does not send messages: they have no tool for it. They
+  write research and drafts for you.
+- A team run takes minutes and 15 to 60 requests of your free limit, so use it for big jobs only.
+- A scheduled task may start with `/team` too, to work on a goal every day. It saves no lessons.
+
 ## Drawing
 
 Ask for a clock, a diagram, a logo or a simple scene. A board opens and you watch it being drawn.
@@ -124,6 +150,25 @@ follow the link to get your free key, and paste it. Keys are stored encrypted on
 | ModelScope, Gonka Broker, AxForge | An identity check, a phone number, or a card that is not charged |
 
 Free providers may keep or learn from what you send. Read their terms before you share anything private.
+
+### Use a server of your own
+
+Any server that speaks the OpenAI format works. Save a file such as
+`%USERPROFILE%\.ultron\providers\my-server.json`, without the key:
+
+```json
+{
+  "id": "my-server",
+  "name": "My server",
+  "is_custom": true,
+  "own_server": true,
+  "base_url": "https://example.com/v1",
+  "extra_models": [{ "id": "my-model", "name": "My model" }]
+}
+```
+
+Then open **Settings**, click **Add key** next to it and paste the key. Ultron tries each model and
+says what it can do. Those that can use tools are asked first, before the free models.
 
 ## Better speech recognition
 

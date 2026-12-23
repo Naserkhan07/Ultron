@@ -475,6 +475,40 @@ mod tests {
         assert_eq!(decrypt("plain", &master).as_deref(), Some("plain"));
     }
 
+    /// What a server of the user's own really answers. Uses the saved key and
+    /// never prints it: `OWN=my-server cargo test --release live_own -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "asks a real server"]
+    async fn live_own() {
+        let id = std::env::var("OWN").expect("OWN is the provider's id");
+        let home = PathBuf::from(std::env::var("USERPROFILE").unwrap());
+        let providers = Providers::new(home.join("none"), &home.join(".ultron"));
+        let models = std::env::var("MODELS").unwrap_or_else(|_| providers.stored(&id).unwrap()["extra_models"][0]["id"].as_str().unwrap().into());
+        let http = reqwest::Client::new();
+        let tools = json!([{"type": "function", "function": {"name": "open_app", "description": "Opens an app on this PC.",
+            "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}}]);
+        for model in models.split(',') {
+            let plain = json!({"model": model, "messages": [{"role": "user", "content": "Open the app Notepad. Use the open_app tool."}]});
+            let with = |more: Value| overlay(plain.clone(), &more);
+            let kinds = [("stream", with(json!({"stream": true}))), ("tools", with(json!({"tools": tools}))),
+                ("stream+tools", with(json!({"stream": true, "tools": tools}))),
+                ("stream+tools+no thinking", with(json!({"stream": true, "tools": tools, "reasoning_effort": "none"})))];
+            let endpoint = providers.endpoint(&id).unwrap();
+            let asked = kinds.into_iter().map(|(kind, body)| {
+                let request = endpoint.chat(&http, body).timeout(std::time::Duration::from_secs(60));
+                async move {
+                    let began = std::time::Instant::now();
+                    let said = match request.send().await {
+                        Ok(r) => format!("{} {:?}\n{}", r.status(), r.headers().get("content-type").cloned(), r.text().await.unwrap_or_else(|e| e.to_string())),
+                        Err(e) => e.without_url().to_string(),
+                    };
+                    println!("== {model} {kind} {:.1}s: {}\n", began.elapsed().as_secs_f32(), said.chars().take(1200).collect::<String>());
+                }
+            });
+            futures_util::future::join_all(asked).await;
+        }
+    }
+
     #[test]
     fn rereads_a_provider_file_after_it_changes() {
         let dir = std::env::temp_dir().join(format!("ultron-cache-{}", uuid::Uuid::new_v4()));

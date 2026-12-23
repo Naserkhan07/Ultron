@@ -140,12 +140,14 @@ export function toThread(
   if (answer && running) {
     answer.parts = answer.parts.map((part: any) => {
       if (part.type !== "tool-call" || part.result !== undefined) return part;
-      const at = waiting.findIndex((a) => a.tool_name === part.toolName);
-      if (at < 0) return part;
+      // A specialist at work asks for tools of its own, inside its one call.
+      const inside = part.toolName === "consult_agent";
+      const at = inside ? 0 : waiting.findIndex((a) => a.tool_name === part.toolName);
+      if (at < 0 || !waiting.length) return part;
       const [ask] = waiting.splice(at, 1);
       return {
         ...part,
-        approval: { id: ask!.request_id, prompt: [ask!.findings_summary, ask!.exact_target].filter(Boolean).join("\n\n") },
+        approval: { id: ask!.request_id, prompt: [inside && `${part.args?.role ?? "A specialist"} wants to use ${ask!.tool_name}`, ask!.findings_summary, ask!.exact_target].filter(Boolean).join("\n\n") },
       };
     });
   }

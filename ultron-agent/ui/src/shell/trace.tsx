@@ -60,7 +60,7 @@ const blockClass =
  * Ultron needs a yes or no.
  */
 export function ToolCall(props: ToolCallMessagePartProps): ReactNode {
-  const { toolName, argsText, result, isError, status, approval } = props;
+  const { toolName, args, argsText, result, isError, status, approval } = props;
   const isRunning = status?.type === "running";
   const duration = useToolDuration(isRunning);
   if (approval) return <ToolFallback {...props} />;
@@ -70,7 +70,7 @@ export function ToolCall(props: ToolCallMessagePartProps): ReactNode {
       <DisclosureTrigger
         live={isRunning}
         label={isRunning ? "running" : isError ? "failed" : "ran"}
-        detail={toolName}
+        detail={typeof args?.role === "string" ? args.role : toolName}
         meta={duration !== null ? formatDuration(duration) : undefined}
       />
       <ToolFallbackContent>

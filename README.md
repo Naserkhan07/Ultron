@@ -31,7 +31,7 @@ Talk to it or type, and let it work with your files, apps and browser.</p>
 | **Drawing** | "Draw a clock showing ten past ten": the model plans the picture once and a pen draws it on Ultron's board. Save it as SVG or PNG. |
 | **Browser control** | Opens pages in its own browser profile, reads them, clicks, types, and pulls out text, links and tables. |
 | **Files and commands** | Finds, reads, writes and edits files, works with Word and PowerPoint, and runs PowerShell. |
-| **Agent team** | Twelve specialists, such as an architect, a researcher and a critic, advise on bigger jobs. |
+| **Agent team** | Type `/team` and a goal: an architect plans it, specialists do the steps with their own tools, a critic checks the result and has it repaired, and one lesson is kept if you agree. Each of the twelve has only the tools it needs, and you are asked as usual before anything risky. |
 | **Memory** | Remembers what you ask it to and uses it in later chats. |
 | **Optional thinking** | Models answer directly, which saves time and your provider's limit. Switch on a thinking button in the settings if you want one. |
 

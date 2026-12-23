@@ -34,6 +34,7 @@ mod lineup;
 mod toolbox;
 mod tools;
 mod takeover;
+mod team;
 mod vision;
 mod screencheck;
 mod web;

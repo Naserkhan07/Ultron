@@ -279,7 +279,8 @@ async fn free_accounts(State(app): AppState) -> Json<Value> {
 
 /// Saves the user's key for one of the free providers, or forgets it.
 async fn set_free_account(State(app): AppState, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
-    if !crate::lineup::is_account(&id) {
+    let own = crate::lineup::is_own(&app, &id);
+    if !own && !crate::lineup::is_account(&id) {
         return not_found();
     }
     let key = body["api_key"].as_str().unwrap_or_default().trim().to_string();
@@ -293,6 +294,12 @@ async fn set_free_account(State(app): AppState, Path(id): Path<String>, Json(bod
         return fail(status, &why);
     }
     crate::lineup::key_changed(&app, &id);
+    if own && !key.is_empty()
+        && let Err(why) = crate::lineup::try_own(&app, &id).await
+    {
+        let _ = app.providers.set_key(&id, "", None);
+        return fail(StatusCode::UNPROCESSABLE_ENTITY, &why);
+    }
     Json(crate::lineup::accounts(&app)).into_response()
 }
 

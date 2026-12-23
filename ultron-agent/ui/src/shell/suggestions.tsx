@@ -8,7 +8,7 @@ const SUGGESTIONS = [
   { label: "What's open on my PC", prompt: "List the windows that are open on my desktop, then tell me what each app is." },
   { label: "Today's tech news", prompt: "Open https://news.ycombinator.com in your browser and give me the five top stories with links." },
   { label: "Look in my workspace", prompt: "List the files in your workspace and tell me what each one is for." },
-  { label: "Plan a project", prompt: "Objective: plan a small project to learn Rust in two weeks. Ask the architect for the plan and the critic to review it." },
+  { label: "Put the team to work", prompt: ":command[/team]{name=team} Plan how I can learn Rust in two weeks and save it as rust-plan.md in your workspace." },
   { label: "Ask three models", prompt: "Use the round table to ask several models: what is the best way to learn a language in three months? Then combine the answers." },
   { label: "Weather in Tokyo", prompt: "What's the weather in Tokyo today? Look it up." },
   { label: "Control an app", prompt: "Open Character Map, tell me which controls it has, and then close it." },

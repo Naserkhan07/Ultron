@@ -21,6 +21,7 @@ use crate::{
     context::{self, Summary},
     browser, draw, gate, instant, mcp, media, pilot, thinking, toolbox, vision, screencheck,
     lineup::{self, Failure},
+    team,
     providers::ModelSlot,
     store::now,
     tools,
@@ -413,6 +414,8 @@ async fn approved(app: &App, turn: &Turn, call: &ToolCall, args: &Value, why: &s
 
 const TOOK_OVER: &str = "The user is using the computer now. Do not draw again, here or anywhere else, and open nothing: \
     tell them in one sentence that the drawing is unfinished and that they can ask for it again.";
+/// Also how `team` knows that a part is missing because of a no.
+pub const NOT_APPROVED: &str = "The user did not approve this action";
 const SAID_NO: &str = "The user said no. Do not try another way round; stop and tell them what was left undone.";
 
 /// Ask if needed, then run one call. Folders that are off limits stay so.
@@ -513,13 +516,18 @@ async fn perform(app: &App, turn: &Turn, outside: &[mcp::Offered], call: &ToolCa
         }
         return Ok(said);
     }
+    if call.name == agents::CONSULT {
+        let (role, task) = agents::assignment(&args)?;
+        // Boxed, because the specialist's own calls come through here again.
+        return Box::pin(work(app, turn, outside, role, task)).await;
+    }
     if agents::is_agent_tool(&call.name) {
         return agents::run(app, &call.name, &args).await;
     }
     if let Some(tool) = outside.iter().find(|t| t.name == call.name) {
         let why = "This runs a tool from an outside MCP server";
         if !approved(app, turn, call, &args, why).await {
-            return Err("The user did not approve this action".into());
+            return Err(NOT_APPROVED.into());
         }
         return app.mcp.call(&tool.server, &tool.tool, &args, &app.providers).await.map(tools::truncate);
     }
@@ -530,11 +538,162 @@ async fn perform(app: &App, turn: &Turn, outside: &[mcp::Offered], call: &ToolCa
         tools::Access::Refused(why) => return Err(format!("Refused: {why}")),
         tools::Access::Ask(why) => {
             if !approved(app, turn, call, &args, why).await {
-                return Err("The user did not approve this action".into());
+                return Err(NOT_APPROVED.into());
             }
         }
     }
     app.tools.run(&call.name, &args).await
+}
+
+/// Rounds of tool calls one specialist gets for its task.
+const WORK_STEPS: usize = 14;
+/// Of a specialist's own tool results, what it gets to read of each.
+const WORK_RESULT: usize = 12_000;
+
+/// One specialist does its task with its own tools, in a conversation of its
+/// own that the chat does not keep. The report starts with what it really did,
+/// written down here, so nobody has to believe the model's word for it.
+async fn work(app: &App, turn: &Turn, outside: &[mcp::Offered], role: &agents::Role, task: &str) -> Result<String, String> {
+    let mut kit: Vec<Value> = toolbox::all(app).into_iter()
+        .filter(|d| role.may_use(toolbox::name(d)) && app.toolbox.is_on(toolbox::name(d))).collect();
+    if role.kit == agents::Kit::Everything {
+        kit.extend(outside.iter().map(|t| t.definition.clone()));
+    }
+    let offered: Vec<String> = kit.iter().map(|d| toolbox::name(d).to_string()).collect();
+    let kit = json!(kit);
+    let system = agents::briefing(app, role);
+    let (unseen, info) = (Run::new(), TurnInfo { turn_id: "", turn_seq: 0, user_id: "" });
+    let mut history = vec![message("task", "message", "user", vec![text_part(task, None, false, None)], "completed", &json!({}))];
+    let mut did: Vec<String> = Vec::new();
+    let mut repeats = Repeats::default();
+    // One no is enough: the same tool is not asked for again in other words.
+    let mut refused: Vec<String> = Vec::new();
+    let mut last = offered.is_empty();
+    for step in 1.. {
+        last |= step >= WORK_STEPS || crate::takeover::stopped() || app.approvals.refused(&turn.session_id);
+        let mut request = context::request(&system, &history, None);
+        if last && !did.is_empty() {
+            request.push(json!({"role": "user", "content": "(No more tools now. Write your report, and say what is unfinished.)"}));
+        }
+        let mut said = String::new();
+        let calls = answer(app, &request, if last { &Value::Null } else { &kit }, &mut Vec::new(), |kind, text| {
+            if kind == "message" {
+                said.push_str(text);
+            }
+        }).await.map_err(|e| e.to_string())?;
+        if calls.is_empty() || last {
+            let done = if offered.is_empty() { String::new() } else if did.is_empty() { "Actions: none\n\n".into() } else { format!("Actions:\n{}\n\n", did.join("\n")) };
+            return Ok(tools::truncate(format!("{} agent:\n{done}{}", role.title, said.trim())));
+        }
+        for call in &calls {
+            let ordinal = history.len();
+            history.push(tool_request(&unseen, &info, ordinal, call));
+        }
+        for call in &calls {
+            let mut result = if refused.contains(&call.name) {
+                Err(format!("The user said no to {} for this task. Do without it, and report what could not be done", call.name))
+            } else if offered.contains(&call.name) {
+                perform(app, turn, outside, call).await.map(|text| vision::split(&text).0)
+            } else {
+                Err(format!("The {} has no tool called {}", role.title, call.name))
+            };
+            if result.as_ref().is_err_and(|why| why == NOT_APPROVED) {
+                refused.push(call.name.clone());
+            }
+            last |= repeats.note(&call.name, &mut result);
+            let (Ok(text) | Err(text)) = &mut result;
+            *text = context::clip(text, WORK_RESULT).to_string();
+            let one_line = |t: &str, most| context::clip(&t.split_whitespace().collect::<Vec<_>>().join(" "), most).to_string();
+            did.push(format!("- {} {} -> {}", call.name, one_line(&call.arguments, 160),
+                match &result { Ok(text) => one_line(text, 160), Err(why) => format!("FAILED: {}", one_line(why, 160)) }));
+            let ordinal = history.len();
+            history.push(tool_result(&unseen, &info, ordinal, call, result));
+        }
+    }
+    unreachable!()
+}
+
+/// Lets `team` make calls that show in the chat like the model's own.
+pub struct Desk<'a> {
+    run: &'a Run,
+    turn: &'a Turn,
+    info: &'a TurnInfo<'a>,
+    outside: &'a [mcp::Offered],
+    output: &'a mut Vec<Value>,
+}
+
+impl Desk<'_> {
+    pub fn session(&self) -> &str {
+        &self.turn.session_id
+    }
+
+    pub fn unattended(&self) -> bool {
+        self.turn.unattended
+    }
+
+    pub async fn call(&mut self, app: &App, tool: &str, args: Value) -> Result<String, String> {
+        let call = ToolCall {
+            id: format!("call_{}", uuid::Uuid::new_v4().simple()),
+            name: tool.into(),
+            arguments: args.to_string(),
+            signature: String::new(),
+        };
+        let begun = Instant::now();
+        self.output.push(tool_request(self.run, self.info, self.output.len(), &call));
+        let result = perform(app, self.turn, self.outside, &call).await;
+        self.output.push(tool_result(self.run, self.info, self.output.len(), &call, result.clone()));
+        println!("team: {tool} {} {:.1}s", args["role"].as_str().unwrap_or_default(), begun.elapsed().as_secs_f32());
+        // Saved after each step: a team can be at work for minutes.
+        save(app, &self.turn.chat_id, self.output);
+        result
+    }
+}
+
+/// The next answer from whichever model works. Goes on with the next one where
+/// a model fails, also in mid-sentence. `emit` gets the words as they come.
+async fn answer(
+    app: &App,
+    request: &[Value],
+    offered: &Value,
+    tried: &mut Vec<ModelSlot>,
+    mut emit: impl FnMut(&'static str, &str),
+) -> anyhow::Result<Vec<ToolCall>> {
+    let pictures = media::has_pictures(request);
+    let mut last = None;
+    let mut written = String::new();
+    let mut calls = Vec::new();
+    loop {
+        let (slot, begun) = match first_to_begin(app, tried, pictures, request, &written, offered).await {
+            Ok(first) => first,
+            Err(failure) => anyhow::bail!(app.lineup.excuse(failure.as_ref().or(last.as_ref()))),
+        };
+        let before = written.len();
+        calls.clear();
+        let said = stream_model(app, begun, &mut calls, |kind, delta| {
+            if kind == "message" {
+                written.push_str(delta);
+            }
+            emit(kind, delta);
+        })
+        .await;
+        let failure = match said {
+            // Busy models sometimes send nothing at all.
+            Ok(()) if calls.is_empty() && written[before..].trim().is_empty() => Failure::new("an empty answer"),
+            Ok(()) => break,
+            Err(failure) => failure,
+        };
+        app.lineup.failed(&slot, &failure);
+        last = Some(failure);
+    }
+    Ok(calls
+        .into_iter()
+        .map(|(_, mut call): (u64, ToolCall)| {
+            if call.id.is_empty() {
+                call.id = format!("call_{}", uuid::Uuid::new_v4().simple());
+            }
+            call
+        })
+        .collect())
 }
 
 /// Alternate between the model and its tool calls until it gives an answer.
@@ -551,7 +710,8 @@ async fn converse(
     app.approvals.begin(&turn.session_id);
     crate::takeover::clear();
     app.vision.set_live(&turn.session_id, false);
-    if instantly(app, run, turn, info, output).await {
+    let goal = team::goal(&turn.text);
+    if goal.is_none() && instantly(app, run, turn, info, output).await {
         return Ok(());
     }
     let mut system = app.system_prompt();
@@ -572,65 +732,50 @@ async fn converse(
     };
     let mut repeats = Repeats::default();
     let mut stuck = false;
+    let mut reported = None;
+    if let Some(goal) = goal {
+        let mut desk = Desk { run, turn, info, outside: &outside, output };
+        let report = team::run(app, &mut desk, &goal).await;
+        system = team::closing(&report);
+        reported = Some(report);
+        history.drain(..history.len().saturating_sub(1));
+        // The report says it all; the steps stay in the chat for later.
+        stuck = true;
+    }
     for step in 0.. {
         let limit = if app.vision.is_live(&turn.session_id) { LIVE_STEPS } else { MAX_STEPS };
         if step >= limit {
             break;
         }
-        let mut calls = Vec::new();
         let started = output.len();
         let asked = Instant::now();
         let request = context::request(&system, &history, summary.as_ref());
-        let pictures = media::has_pictures(&request);
-        // Goes on with the next model where one fails, also in mid-sentence.
         let mut tried: Vec<ModelSlot> = Vec::new();
-        let mut last = None;
-        let mut written = String::new();
-        loop {
-            let offered = if stuck { &Value::Null } else { &definitions };
-            let (slot, begun) = match first_to_begin(app, &mut tried, pictures, &request, &written, offered).await {
-                Ok(first) => first,
-                Err(failure) => anyhow::bail!(app.lineup.excuse(failure.as_ref().or(last.as_ref()))),
-            };
-            let before = written.len();
-            calls.clear();
-            let answer = stream_model(app, begun, &mut calls, |kind, delta| {
-                if kind == "message" {
-                    written.push_str(delta);
-                }
-                if open.as_ref().is_some_and(|b| b.kind != kind) {
-                    output.push(open.take().unwrap().close(run));
-                }
+        let calls = answer(app, &request, if stuck { &Value::Null } else { &definitions }, &mut tried, |kind, delta| {
+            if open.as_ref().is_some_and(|b| b.kind != kind) {
+                output.push(open.take().unwrap().close(run));
+            }
+            let ordinal = output.len();
+            open.get_or_insert_with(|| Block::open(run, kind, info.metadata(ordinal))).append(run, delta);
+        })
+        .await;
+        let calls = match (calls, &reported) {
+            (Ok(calls), _) => calls,
+            // The team's work is there even if no model is left to tell of it.
+            (Err(why), Some(report)) => {
                 let ordinal = output.len();
-                open.get_or_insert_with(|| Block::open(run, kind, info.metadata(ordinal)))
-                    .append(run, delta);
-            })
-            .await;
-            let failure = match answer {
-                // Busy models sometimes send nothing at all.
-                Ok(()) if calls.is_empty() && written[before..].trim().is_empty() => Failure::new("an empty answer"),
-                Ok(()) => break,
-                Err(failure) => failure,
-            };
-            app.lineup.failed(&slot, &failure);
-            last = Some(failure);
-        }
+                open.get_or_insert_with(|| Block::open(run, "message", info.metadata(ordinal)))
+                    .append(run, &format!("{why}\n\nUntil then, this is what the team did:\n\n{report}"));
+                Vec::new()
+            }
+            (Err(why), None) => return Err(why),
+        };
         if let Some(block) = open.take() {
             output.push(block.close(run));
         }
         if calls.is_empty() || stuck {
             return Ok(());
         }
-
-        let calls: Vec<ToolCall> = calls
-            .into_iter()
-            .map(|(_, mut call)| {
-                if call.id.is_empty() {
-                    call.id = format!("call_{}", uuid::Uuid::new_v4().simple());
-                }
-                call
-            })
-            .collect();
         for call in &calls {
             output.push(tool_request(run, info, output.len(), call));
         }
@@ -819,6 +964,40 @@ async fn begin(app: &App, slot: &ModelSlot, messages: Vec<Value>, definitions: &
         }
     }
     Ok(begun)
+}
+
+/// Whether a model can use tools and see pictures, tried the way it is used.
+pub async fn try_out(app: &App, slot: &ModelSlot) -> Result<(bool, bool), Failure> {
+    /// Long enough for a server that has to wake up first.
+    const WAKES: std::time::Duration = std::time::Duration::from_secs(90);
+    let ask = async |messages: Value, tools: Value| {
+        tokio::time::timeout(WAKES, async {
+            let begun = begin(app, slot, messages.as_array().cloned().unwrap_or_default(), &tools).await?;
+            let (mut calls, mut said) = (Vec::new(), String::new());
+            stream_model(app, begun, &mut calls, |kind, text| if kind == "message" { said.push_str(text) }).await?;
+            Ok::<_, Failure>((calls, said))
+        }).await.unwrap_or_else(|_| Err(Failure::new(lineup::SLOW)))
+    };
+    let tools = json!([{"type": "function", "function": {"name": "open_app", "description": "Opens an app on this PC.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}}]);
+    let (calls, _) = ask(json!([{"role": "user", "content": "Open the app Notepad. Use the open_app tool."}]), tools).await?;
+    let uses_tools = calls.iter().any(|(_, c)| c.name == "open_app"
+        && serde_json::from_str::<Value>(&c.arguments).is_ok_and(|a| a["name"].as_str().is_some_and(|n| n.to_lowercase().contains("notepad"))));
+    let picture = image::RgbImage::from_fn(256, 128, |x, _| image::Rgb(if x < 128 { [0, 160, 0] } else { [255, 140, 0] }));
+    let mut bytes = Vec::new();
+    if image::codecs::jpeg::JpegEncoder::new(&mut bytes).encode_image(&picture).is_err() {
+        return Ok((uses_tools, false));
+    }
+    let url = format!("data:image/jpeg;base64,{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes));
+    let question = json!([{"role": "user", "content": [
+        {"type": "text", "text": "Which two colours are in this picture, from left to right? Answer with the two words only."},
+        {"type": "image_url", "image_url": {"url": url}}]}]);
+    // A model that cannot see may refuse the picture; it can still work.
+    let sees = ask(question, json!([])).await.is_ok_and(|(_, said)| {
+        let said = said.to_lowercase();
+        said.find("green").zip(said.find("orange")).is_some_and(|(left, right)| left < right)
+    });
+    Ok((uses_tools, sees))
 }
 
 /// Whether a piece of a stream holds more than an empty beginning.

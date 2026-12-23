@@ -49,6 +49,9 @@ pub struct Entry {
     pub slot: ModelSlot,
     /// Takes pictures.
     pub sees: bool,
+    /// On a server of the user's own; those are asked first.
+    #[serde(default)]
+    pub own: bool,
 }
 
 /// Why a model gave no answer.
@@ -120,16 +123,19 @@ fn free(provider: &str, list: &[Value]) -> Vec<Entry> {
             .any(|kinds| kinds.as_array().is_some_and(|k| k.iter().any(|k| k.as_str().is_some_and(|k| k.starts_with("image")))))
     };
     list.iter().filter(usable)
-        .map(|m| Entry { slot: ModelSlot { provider_id: provider.into(), model: m["id"].as_str().unwrap_or_default().into() }, sees: sees(m) })
+        .map(|m| Entry { slot: ModelSlot { provider_id: provider.into(), model: m["id"].as_str().unwrap_or_default().into() }, sees: sees(m), own: false })
         .collect()
 }
 
 fn rank(entry: &Entry) -> (usize, usize) {
+    if entry.own {
+        return (0, 0);
+    }
     let id = entry.slot.model.to_lowercase();
     let place = match LAST.iter().position(|n| id.contains(n)) {
         Some(at) => FIRST.len() + 1 + at,
         None => FIRST.iter().position(|n| id.contains(n)).unwrap_or(FIRST.len()),
-    };
+    } + 1;
     let provider = &entry.slot.provider_id;
     let own = WITH_KEY.iter().position(|p| p["id"] == provider.as_str());
     (place, own.unwrap_or_else(|| WITH_KEY.len() + PROVIDERS.iter().position(|p| p == provider).unwrap_or(PROVIDERS.len())))
@@ -160,7 +166,7 @@ impl Lineup {
         let saved: Option<Vec<Entry>> = fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok());
         // Works without an account, until the lists have been read.
         let line = saved.filter(|l| !l.is_empty()).unwrap_or_else(|| {
-            let seed = |p: &str, m: &str| Entry { slot: ModelSlot { provider_id: p.into(), model: m.into() }, sees: false };
+            let seed = |p: &str, m: &str| Entry { slot: ModelSlot { provider_id: p.into(), model: m.into() }, sees: false, own: false };
             vec![seed("kilo", "kilo-auto/free"), seed("openrouter", "openrouter/free")]
         });
         Self { path, line: Mutex::new(line), resting: Default::default(), thinkers: Default::default() }
@@ -212,7 +218,12 @@ impl Lineup {
             self.thinkers.lock().unwrap().insert(key(&slot.provider_id, &slot.model), Instant::now() + day);
             return;
         }
-        let (all, time) = rest(failure);
+        let (all, mut time) = rest(failure);
+        // A small server falls asleep when nobody asks. The question wakes it,
+        // so it is soon worth asking again.
+        if failure.said == SLOW && self.line.lock().unwrap().iter().any(|e| e.own && e.slot == *slot) {
+            time = Duration::from_secs(60);
+        }
         // Never the provider's words: they can hold account details.
         eprintln!("{} {} did not answer ({}); next model", slot.provider_id, slot.model,
             failure.status.map_or_else(|| if [OFFLINE, SLOW].contains(&failure.said.as_str()) { failure.said.clone() } else { "error".into() }, |s| s.to_string()));
@@ -247,8 +258,82 @@ pub fn use_keys(app: &App) {
         app.lineup.set(id, models.map(|m| Entry {
             slot: ModelSlot { provider_id: id.into(), model: m["id"].as_str().unwrap_or_default().into() },
             sees: m["sees"] == true,
+            own: false,
         }).collect());
     }
+    app.lineup.line.lock().unwrap().retain(|e| !e.own);
+    for server in own_servers(app) {
+        let id = server["id"].as_str().unwrap_or_default();
+        app.lineup.set(id, own_entries(&server));
+    }
+}
+
+/// Servers of the user's own: files in `<data-dir>/providers` marked `own_server`.
+fn own_servers(app: &App) -> Vec<Value> {
+    app.providers.list().into_iter().filter(|p| p["own_server"] == true && p["enabled"] != false).collect()
+}
+
+/// Its models that were found to work. One that cannot use tools would only
+/// talk about doing things, so it stays out.
+fn own_entries(server: &Value) -> Vec<Entry> {
+    let id = server["id"].as_str().unwrap_or_default();
+    server["extra_models"].as_array().into_iter().flatten()
+        .filter_map(|m| m["id"].as_str())
+        .filter(|m| server["tried_out"][*m]["tools"] == true && server["api_key"] != "")
+        .map(|m| Entry {
+            slot: ModelSlot { provider_id: id.into(), model: m.into() },
+            sees: server["tried_out"][m]["sees"] == true,
+            own: true,
+        })
+        .collect()
+}
+
+/// What a trial says about a model, or nothing if it was only a bad moment.
+fn verdict(outcome: &Result<(bool, bool), Failure>) -> Option<Value> {
+    match outcome {
+        Ok((tools, sees)) => Some(json!({"tools": tools, "sees": sees,
+            "said": match (tools, sees) {
+                (true, true) => "ready, and it can see the screen",
+                (true, false) => "ready, but it cannot see pictures",
+                (false, _) => "can only chat, so it is left out",
+            }})),
+        Err(f) if f.said == THINKS => Some(json!({"tools": false, "said": "always thinks first, so it is left out"})),
+        Err(f) => match f.status.map(|s| s.as_u16()) {
+            Some(401 | 403) => Some(json!({"tools": false, "refused": true, "said": "the key was refused"})),
+            Some(400 | 404 | 422) => Some(json!({"tools": false, "said": "the server does not accept it"})),
+            _ => None,
+        },
+    }
+}
+
+/// Tries every model of the user's own server. Fails if the key is refused.
+pub async fn try_own(app: &App, id: &str) -> Result<(), String> {
+    let server = app.providers.view(id).map_err(|(_, why)| why)?;
+    let models: Vec<String> = server["extra_models"].as_array().into_iter().flatten()
+        .filter_map(|m| m["id"].as_str().map(String::from)).collect();
+    let mut tried = server["tried_out"].as_object().cloned().unwrap_or_default();
+    let mut refused = !models.is_empty();
+    // One after the other: a small server may not manage several at once.
+    for model in models {
+        let slot = ModelSlot { provider_id: id.into(), model: model.clone() };
+        let outcome = crate::chat::try_out(app, &slot).await;
+        let found = verdict(&outcome);
+        println!("{id} {model}: {}", found.as_ref().map_or("no answer", |v| v["said"].as_str().unwrap_or_default()));
+        refused &= found.as_ref().is_some_and(|v| v["refused"] == true);
+        match found {
+            Some(found) => _ = tried.insert(model, found),
+            None => _ = tried.entry(model).or_insert_with(|| json!({"tools": false, "said": "did not answer; tried again at the next start"})),
+        }
+        if refused {
+            break;
+        }
+    }
+    if refused {
+        return Err("The server refused this key.".into());
+    }
+    app.providers.update(id, |p| { p["tried_out"] = Value::Object(tried); Ok(()) }).map_err(|(_, why)| why)?;
+    use_keys(app);
+    Ok(())
 }
 
 /// The user changed a key: what it was refused for no longer counts.
@@ -262,14 +347,24 @@ static OPENROUTER: LazyLock<Value> = LazyLock::new(|| {
     json!({"id": "openrouter", "name": "OpenRouter", "key_page": "https://openrouter.ai/settings/keys", "note": "No card. 50 requests a day."})
 });
 
-/// The providers the user can add with a free key.
+fn own_note(server: &Value) -> String {
+    let said: Vec<String> = server["extra_models"].as_array().into_iter().flatten()
+        .filter_map(|m| m["id"].as_str())
+        .filter_map(|m| Some(format!("{m}: {}.", server["tried_out"][m]["said"].as_str()?)))
+        .collect();
+    if said.is_empty() { "Your own server. Its models are tried when you add the key.".into() } else { said.join(" ") }
+}
+
+/// The user's own servers, and the providers they can add with a free key.
 pub fn accounts(app: &App) -> Value {
-    std::iter::once(&*OPENROUTER).chain(WITH_KEY.iter()).map(|p| {
+    let own = own_servers(app).into_iter().map(|p| json!({"id": p["id"], "name": p["name"], "note": own_note(&p),
+        "key_page": "", "needs_account": false, "added": p["api_key"] != ""}));
+    own.chain(std::iter::once(&*OPENROUTER).chain(WITH_KEY.iter()).map(|p| {
         let id = p["id"].as_str().unwrap_or_default();
         json!({"id": id, "name": p["name"], "note": p["note"], "key_page": p["key_page"],
                "needs_account": p["needs_account"] == true,
                "added": app.providers.endpoint(id).is_ok_and(|e| e.api_key.is_some())})
-    }).collect()
+    })).collect()
 }
 
 /// The address for an account of the user's, where it is part of one.
@@ -283,6 +378,10 @@ pub fn address(provider: &str, account: &str) -> Result<Option<String>, &'static
     Ok(Some(url.replace("{account_id}", account)))
 }
 
+pub fn is_own(app: &App, id: &str) -> bool {
+    own_servers(app).iter().any(|p| p["id"] == id)
+}
+
 pub fn is_account(id: &str) -> bool {
     id == "openrouter" || WITH_KEY.iter().any(|p| p["id"] == id)
 }
@@ -290,6 +389,16 @@ pub fn is_account(id: &str) -> bool {
 /// Reads the providers' lists now and every few hours.
 pub async fn keep_fresh(app: std::sync::Arc<App>) {
     use_keys(&app);
+    // Wakes the user's own servers, and sees what they can do today.
+    let own = app.clone();
+    tokio::spawn(async move {
+        for server in own_servers(&own).iter().filter(|p| p["api_key"] != "") {
+            let id = server["id"].as_str().unwrap_or_default();
+            if let Err(why) = try_own(&own, id).await {
+                eprintln!("{id}: {why}");
+            }
+        }
+    });
     loop {
         let mut read = 0;
         for provider in PROVIDERS {
@@ -350,7 +459,7 @@ mod tests {
     use super::*;
 
     fn entry(provider: &str, model: &str, sees: bool) -> Entry {
-        Entry { slot: ModelSlot { provider_id: provider.into(), model: model.into() }, sees }
+        Entry { slot: ModelSlot { provider_id: provider.into(), model: model.into() }, sees, own: false }
     }
 
     fn lineup(entries: Vec<Entry>) -> Lineup {
@@ -426,6 +535,24 @@ mod tests {
         assert_eq!(next(&all, false), "");
         assert!(line.excuse(None).contains("15 minutes") && !line.excuse(None).contains("429"));
         assert!(line.excuse(Some(&Failure::new(OFFLINE))).contains("internet"));
+    }
+
+    #[test]
+    fn asks_the_users_own_server_first_with_what_works_there() {
+        let mut server = json!({"id": "mine", "api_key": "******", "extra_models": [{"id": "talker"}, {"id": "doer"}, {"id": "new"}],
+            "tried_out": {"talker": verdict(&Ok((false, true))), "doer": verdict(&Ok((true, true)))}});
+        let line = lineup(Vec::new());
+        line.set("kilo", vec![entry("kilo", "nvidia/nemotron-3.5-lightning:free", false)]);
+        line.set("mine", own_entries(&server));
+        let first = line.next(&[], true, &quiet()).unwrap();
+        assert_eq!((first.slot.model.as_str(), first.sees, line.line.lock().unwrap().len()), ("doer", true, 2));
+        line.failed(&first.slot, &Failure::new(SLOW));
+        let until = line.resting.lock().unwrap()["mine doer"];
+        assert!(until <= Instant::now() + Duration::from_secs(60), "it was only asleep");
+        server["api_key"] = json!("");
+        assert!(own_entries(&server).is_empty());
+        assert!(verdict(&Err(Failure::new(SLOW))).is_none(), "a bad moment changes nothing");
+        assert_eq!(verdict(&Err(refused(401, ""))).unwrap()["refused"], true);
     }
 
     #[test]

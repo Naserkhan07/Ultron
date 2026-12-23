@@ -1,10 +1,17 @@
 "use client";
 
-import { QuoteIcon, SparklesIcon, TableIcon } from "lucide-react";
+import { QuoteIcon, SparklesIcon, TableIcon, UsersIcon } from "lucide-react";
 
 // A command is sent inside the message. What each one means is told to the model
 // in the agent's prompt (src/agents.rs): keep the two lists the same.
 export const HOME_COMMANDS = [
+  {
+    id: "team",
+    type: "command",
+    label: "/team",
+    description: "The whole team works on a goal",
+    icon: "team",
+  },
   {
     id: "table",
     type: "command",
@@ -29,6 +36,7 @@ export const HOME_COMMANDS = [
 ] as const;
 
 export const COMMAND_ICONS = {
+  team: UsersIcon,
   table: TableIcon,
   cite: QuoteIcon,
   simple: SparklesIcon,
