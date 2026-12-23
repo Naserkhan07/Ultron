@@ -117,6 +117,32 @@ static SPOT: LazyLock<Regex> = LazyLock::new(|| {
 /// More than one thing to do, or something that has to be worked out.
 static SEVERAL: LazyLock<Regex> = LazyLock::new(|| re(r"\b(?:and|then|after|before|until|which|if|aur|phir)\b|[,;:]|[.!?]\s"));
 
+/// Whether something is to be done, not only answered.
+pub fn is_command(text: &str) -> bool {
+    static DO: LazyLock<Regex> = LazyLock::new(|| {
+        re(concat!(
+            r"^(?:(?:completely|then|go\s+and)\s+)?(?:open|close|quit|exit|launch|start|stop|switch|change|set|turn|click|tap|press|push|hit|type|write|enter|paste|copy|cut|",
+            r"select|choose|scroll|minimi[sz]e|maximi[sz]e|restore|move|drag|resize|play|pause|skip|mute|unmute|increase|decrease|lower|raise|search|",
+            r"go|clear|delete|remove|save|send|reply|rename|create|make|draw|download|install|uninstall|refresh|reload|zoom|log|sign|join|call|put|add|undo|redo|show|bring)\b",
+            r"|\b(?:karo|kar\s*do|kardo|kholo|khol\s*do|band|chalao|chala\s*do|likho|bhejo|dabao|hatao|dikhao)\b"
+        ))
+    });
+    DO.is_match(POLITE.replace(text.trim(), "").trim())
+}
+
+/// Whether a command wants something done inside an app, so that opening the
+/// app alone does not fulfil it.
+pub fn is_inside_an_app(text: &str) -> bool {
+    static INSIDE: LazyLock<Regex> = LazyLock::new(|| {
+        re(concat!(
+            r"^(?:(?:completely|then|now|go\s+and)\s+)?(?:close|quit|exit|stop|switch|change|set|turn|click|tap|press|push|hit|type|write|enter|paste|copy|cut|select|choose|scroll|",
+            r"minimi[sz]e|maximi[sz]e|restore|move|drag|resize|pause|skip|mute|unmute|increase|decrease|lower|raise|go\s+back|clear|delete|remove|save|send|reply|rename|",
+            r"refresh|reload|zoom|add|undo|redo)\b"
+        ))
+    });
+    INSIDE.is_match(POLITE.replace(text.trim(), "").trim())
+}
+
 /// The part of the screen meant, in thirds.
 fn spot(text: &str) -> Option<(i32, i32)> {
     let m = SPOT.captures(text).filter(|m| m.name("down").or(m.name("across")).is_some())?;
@@ -515,6 +541,18 @@ pub fn read(text: &str) -> Option<Intent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_a_command_from_a_question() {
+        for command in ["Now switch the calculator to scientific mode.", "Ok, close it", "isko band karo", "Please write hello there"] {
+            assert!(is_command(command), "{command}");
+        }
+        assert!(is_inside_an_app("Go back to standard mode.") && is_inside_an_app("Now switch the calculator to scientific mode."));
+        assert!(!is_inside_an_app("Open Chrome.") && !is_inside_an_app("Play some music") && !is_inside_an_app("Go to YouTube"));
+        for other in ["What is the capital of France?", "He is an open-drift gardener.", "Tell me a joke", "How do I open a jar?"] {
+            assert!(!is_command(other), "{other}");
+        }
+    }
 
     #[test]
     fn reads_plain_requests() {

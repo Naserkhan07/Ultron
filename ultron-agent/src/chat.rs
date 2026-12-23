@@ -328,7 +328,7 @@ impl ToolCall {
         if let Some(name) = delta["function"]["name"].as_str().filter(|_| call.name.is_empty()) {
             call.name = name.into();
         }
-        if let Some(signature) = delta["signature"].as_str() {
+        if let Some(signature) = delta["signature"].as_str().or_else(|| delta["extra_content"]["google"]["thought_signature"].as_str()) {
             call.signature = signature.into();
         }
         if let Some(part) = delta["function"]["arguments"].as_str() {
@@ -565,7 +565,7 @@ async fn work(app: &App, turn: &Turn, outside: &[mcp::Offered], role: &agents::R
             request.push(json!({"role": "user", "content": "(No more tools now. Write your report, and say what is unfinished.)"}));
         }
         let mut said = String::new();
-        let calls = answer(app, &request, if last { &Value::Null } else { &kit }, &mut Vec::new(), |kind, text| {
+        let calls = answer(app, &request, if last { &Value::Null } else { &kit }, None, &mut Vec::new(), |kind, text| {
             if kind == "message" {
                 said.push_str(text);
             }
@@ -644,6 +644,7 @@ async fn answer(
     app: &App,
     request: &[Value],
     offered: &Value,
+    quick: Option<Must>,
     tried: &mut Vec<ModelSlot>,
     mut emit: impl FnMut(&'static str, &str),
 ) -> anyhow::Result<Vec<ToolCall>> {
@@ -651,8 +652,11 @@ async fn answer(
     let mut last = None;
     let mut written = String::new();
     let mut calls = Vec::new();
+    // Held back until it is known whether anything was done.
+    let hold = matches!(quick, Some(Must::Act | Must::Admit));
+    let mut claims = 0;
     loop {
-        let (slot, begun) = match first_to_begin(app, tried, pictures, request, &written, offered).await {
+        let (slot, begun) = match first_to_begin(app, tried, pictures, request, &written, offered, quick).await {
             Ok(first) => first,
             Err(failure) => anyhow::bail!(app.lineup.excuse(failure.as_ref().or(last.as_ref()))),
         };
@@ -662,10 +666,27 @@ async fn answer(
             if kind == "message" {
                 written.push_str(delta);
             }
-            emit(kind, delta);
+            if !(hold && kind == "message") {
+                emit(kind, delta);
+            }
         })
         .await;
+        let held = if hold { std::mem::take(&mut written) } else { String::new() };
         let failure = match said {
+            Ok(()) if hold && calls.is_empty() && !held.trim().is_empty() => {
+                if !only_claims(&held, quick) {
+                    emit("message", &held);
+                    break;
+                }
+                println!("{} {} only said it was done; next model", slot.provider_id, slot.model);
+                claims += 1;
+                if claims == 2 {
+                    emit("message", "Sorry, that did not work. Nothing was done.");
+                    break;
+                }
+                continue;
+            }
+            Ok(()) if hold && !calls.is_empty() => break,
             // Busy models sometimes send nothing at all.
             Ok(()) if calls.is_empty() && written[before..].trim().is_empty() => Failure::new("an empty answer"),
             Ok(()) => break,
@@ -708,18 +729,24 @@ async fn converse(
         // The first steps may be done already; a model does the rest.
         history.extend_from_slice(&output[before..]);
     }
+    // What is spoken is short and wants a quick answer: a small request, which
+    // the quickest models take, with the tools that do most of it.
+    let mut quick = goal.is_none() && turn.attachments.is_empty() && turn.text.trim_start().starts_with(VOICE) && app.toolbox.is_on(pilot::ACT);
+    let commanded = instant::is_command(turn.text.trim_start().trim_start_matches(VOICE));
+    let mut brief = quick.then(|| toolbox::brief(app));
     let mut system = app.system_prompt();
     // Recall the notes that match this message, with where each came from.
     if let Some(notes) = crate::memory::recall(&[&app.tools.workspace, &app.tools.agent_dir], &turn.text) {
         system.push_str("\n\nMemory notes that may matter for this message (file:line, cite when you use one):\n");
         system.push_str(&notes);
     }
-    let outside = app.mcp.offered(&app.providers).await;
+    let mut outside = if quick { Vec::new() } else { app.mcp.offered(&app.providers).await };
     let mut all: Vec<Value> = toolbox::all(app).into_iter().filter(|d| app.toolbox.is_on(toolbox::name(d))).collect();
     all.extend(outside.iter().map(|t| t.definition.clone()));
     let definitions = json!(all);
     let overhead = context::tokens(&definitions.to_string());
-    let summary = if turn.isolated {
+    let mut definitions = brief.clone().unwrap_or(definitions);
+    let summary = if turn.isolated || quick {
         None
     } else {
         compact(app, &turn.chat_id, &history, &system, overhead).await
@@ -736,6 +763,8 @@ async fn converse(
         // The report says it all; the steps stay in the chat for later.
         stuck = true;
     }
+    let inside = instant::is_inside_an_app(turn.text.trim_start().trim_start_matches(VOICE));
+    let (mut acted, mut looked) = (false, false);
     for step in 0.. {
         let limit = if app.vision.is_live(&turn.session_id) { LIVE_STEPS } else { MAX_STEPS };
         if step >= limit {
@@ -743,9 +772,16 @@ async fn converse(
         }
         let started = output.len();
         let asked = Instant::now();
-        let request = context::request(&system, &history, summary.as_ref());
+        let request = match &brief {
+            Some(_) => context::brief(&app.quick_prompt(), &history),
+            None => context::request(&system, &history, summary.as_ref()),
+        };
         let mut tried: Vec<ModelSlot> = Vec::new();
-        let calls = answer(app, &request, if stuck { &Value::Null } else { &definitions }, &mut tried, |kind, delta| {
+        let calls = answer(app, &request, if stuck { &Value::Null } else { &definitions }, quick.then_some(match commanded && !acted {
+            true if !looked => Must::Act,
+            true => Must::Admit,
+            false => Must::Answer,
+        }), &mut tried, |kind, delta| {
             if open.as_ref().is_some_and(|b| b.kind != kind) {
                 output.push(open.take().unwrap().close(run));
             }
@@ -775,7 +811,18 @@ async fn converse(
         }
         let answered = Instant::now();
         let mut screens = Vec::new();
+        let mut finished = None;
         for call in &calls {
+            if quick && call.name == toolbox::MORE {
+                // It is a bigger task: from here on with everything there is.
+                (quick, brief) = (false, None);
+                outside = app.mcp.offered(&app.providers).await;
+                let mut all: Vec<Value> = toolbox::all(app).into_iter().filter(|d| app.toolbox.is_on(toolbox::name(d))).collect();
+                all.extend(outside.iter().map(|t| t.definition.clone()));
+                definitions = json!(all);
+                output.push(tool_result(run, info, output.len(), call, Ok("All tools are there now. Go on with the task.".into())));
+                continue;
+            }
             let mut result = perform(app, turn, &outside, call).await.map(|text| {
                 let (text, screen) = vision::split(&text);
                 screens.extend(screen);
@@ -785,7 +832,20 @@ async fn converse(
             if call.name != screencheck::WATCH {
                 stuck |= repeats.note(&call.name, &mut result);
             }
+            let worked = result.as_ref().is_ok_and(|text| !text.contains("FAILED: "));
+            looked |= matches!(call.name.as_str(), pilot::LOOK | pilot::ACT);
+            acted |= worked && call.name != pilot::LOOK && !(inside && call.name == pilot::OPEN);
+            // What to say once it is done came with the last step.
+            let said = serde_json::from_str::<Value>(&call.arguments).ok().and_then(|a| a["say"].as_str().map(|s| s.trim().to_string()));
+            finished = said.filter(|s| quick && !s.is_empty() && worked && !(inside && call.name == pilot::OPEN));
             output.push(tool_result(run, info, output.len(), call, result));
+        }
+        if let Some(said) = finished {
+            println!("step {}: model {:.1}s ({} asked), then done {:.1}s", step + 1, (answered - asked).as_secs_f32(), tried.len(), answered.elapsed().as_secs_f32());
+            let mut block = Block::open(run, "message", info.metadata(output.len()));
+            block.append(run, &said);
+            output.push(block.close(run));
+            return Ok(());
         }
         // Live: a fresh look at the screen after every step, controls and picture
         // together (the controls from Windows, the picture from the capture).
@@ -869,7 +929,7 @@ async fn instantly(app: &App, run: &Run, turn: &Turn, info: &TurnInfo<'_>, outpu
     if turn.unattended || !turn.attachments.is_empty() || !app.toolbox.is_on(pilot::OPEN) || !app.toolbox.is_on(pilot::ACT) {
         return false;
     }
-    let said = turn.text.trim().strip_prefix(":command[/voice]{name=voice}").unwrap_or(&turn.text);
+    let said = turn.text.trim().strip_prefix(VOICE).unwrap_or(&turn.text);
     let Some(steps) = instant::read_all(said) else { return false };
     let mut answers: Vec<String> = Vec::new();
     for (at, step) in steps.iter().enumerate() {
@@ -940,6 +1000,37 @@ async fn summarise(app: &App, transcript: &str) -> anyhow::Result<String> {
     lineup::ask(app, None, messages).await.map(|(_, text)| text).map_err(anyhow::Error::msg)
 }
 
+/// What something spoken needs first.
+#[derive(Clone, Copy, PartialEq)]
+enum Must {
+    /// A command: a tool has to be used.
+    Act,
+    /// A command that nothing was done for yet, only looked: no word that it is done.
+    Admit,
+    Answer,
+}
+
+/// Whether a model answers a command in words as if it were done, though
+/// nothing was. A question back or a "sorry" is fine.
+fn only_claims(text: &str, must: Option<Must>) -> bool {
+    static DONE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)\b(?:done|(?:is|are|has been|have been) (?:now|back)|now (?:in|on|off|back|open|closed)|(?:open|clos|click|press|clear|switch|chang|typ|sav|sent|delet|",
+            r"mov|minimi[sz]|maximi[sz]|start|stopp|play|paus|turn|scroll|select|creat|copi|past|mut)ed|sent|written|set to|kar diya|kar di|ho gaya|ho gayi|khol diya|band kiya)\b"
+        ))
+        .unwrap()
+    });
+    static ADMITS: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\?\s*$|^\s*sorry\b|\b(?:not|cannot|unable|nahi|nahin)\b|n['’]t\b").unwrap());
+    match must {
+        Some(Must::Act) => !ADMITS.is_match(text),
+        Some(Must::Admit) => DONE.is_match(text) && !ADMITS.is_match(text),
+        _ => false,
+    }
+}
+
+/// In front of what was spoken.
+const VOICE: &str = ":command[/voice]{name=voice}";
 /// How long a model may stay silent before the next one is asked.
 const SILENCE: Duration = Duration::from_secs(12);
 /// How long it may take to begin.
@@ -947,6 +1038,8 @@ const FIRST: Duration = Duration::from_secs(9);
 /// A free model that is well begins within two seconds. After this long the
 /// next one is asked as well, and the first to begin gives the answer.
 const IMPATIENT: Duration = Duration::from_millis(1_800);
+/// The same for something spoken, where every second counts.
+const HURRY: Duration = Duration::from_millis(1_000);
 const AT_ONCE: usize = 3;
 
 /// An answer that has begun: what came so far, and the rest of it.
@@ -957,11 +1050,15 @@ struct Begun {
 }
 
 /// Asks one model and waits until its answer begins.
-async fn begin(app: &App, slot: &ModelSlot, messages: Vec<Value>, definitions: &Value) -> Result<Begun, Failure> {
+async fn begin(app: &App, slot: &ModelSlot, messages: Vec<Value>, definitions: &Value, must_act: bool) -> Result<Begun, Failure> {
     let endpoint = app.providers.endpoint_for(slot).map_err(|e| Failure::new(e.to_string()))?;
     let mut body = json!({"model": slot.model, "messages": messages, "stream": true});
     if definitions.as_array().is_some_and(|d| !d.is_empty()) {
         body["tools"] = definitions.clone();
+        // Else a small model may say "done" without having done anything.
+        if must_act && ["groq", "google-free", "openrouter"].contains(&slot.provider_id.as_str()) {
+            body["tool_choice"] = json!("required");
+        }
     }
     let response = thinking::send(app, slot, body).await?;
     let mut begun = Begun { protocol: endpoint.protocol, chunks: Vec::new(), rest: Box::pin(response.bytes_stream().map(|c| c.map(|c| c.to_vec()))) };
@@ -984,7 +1081,7 @@ pub async fn try_out(app: &App, slot: &ModelSlot) -> Result<(bool, bool), Failur
     const WAKES: std::time::Duration = std::time::Duration::from_secs(90);
     let ask = async |messages: Value, tools: Value| {
         tokio::time::timeout(WAKES, async {
-            let begun = begin(app, slot, messages.as_array().cloned().unwrap_or_default(), &tools).await?;
+            let begun = begin(app, slot, messages.as_array().cloned().unwrap_or_default(), &tools, false).await?;
             let (mut calls, mut said) = (Vec::new(), String::new());
             stream_model(app, begun, &mut calls, |kind, text| if kind == "message" { said.push_str(text) }).await?;
             Ok::<_, Failure>((calls, said))
@@ -1039,21 +1136,28 @@ async fn first_to_begin(
     request: &[Value],
     written: &str,
     definitions: &Value,
+    quick: Option<Must>,
 ) -> Result<(ModelSlot, Begun), Option<Failure>> {
+    let size = definitions.to_string().len() + request.iter().map(|m| m.to_string().len()).sum::<usize>();
+    let patience = if quick.is_some() { HURRY } else { IMPATIENT };
     let mut asked: futures_util::stream::FuturesUnordered<futures_util::future::BoxFuture<(ModelSlot, Result<Begun, Failure>)>> = Default::default();
-    let mut waiting: Vec<ModelSlot> = Vec::new();
+    let mut waiting: Vec<(ModelSlot, Instant)> = Vec::new();
     let (mut last, mut more) = (None, true);
     loop {
         if more && asked.len() < AT_ONCE {
-            match app.lineup.next(tried, pictures, &app.thinking) {
+            match app.lineup.next_for(tried, pictures, &app.thinking, quick.is_some(), size) {
                 Some(entry) => {
                     let mut messages = request.to_vec();
                     media::inline(&mut messages, entry.sees).await;
                     go_on(&mut messages, written);
                     tried.push(entry.slot.clone());
-                    waiting.push(entry.slot.clone());
+                    waiting.push((entry.slot.clone(), Instant::now()));
                     asked.push(Box::pin(async move {
-                        let begun = tokio::time::timeout(FIRST, begin(app, &entry.slot, messages, definitions)).await;
+                        let asked = Instant::now();
+                        let begun = tokio::time::timeout(FIRST, begin(app, &entry.slot, messages, definitions, quick == Some(Must::Act))).await;
+                        if let Ok(Ok(_)) = &begun {
+                            app.lineup.answered(&entry.slot, asked.elapsed());
+                        }
                         (entry.slot, begun.unwrap_or_else(|_| Err(Failure::new(lineup::SLOW))))
                     }));
                 }
@@ -1063,25 +1167,27 @@ async fn first_to_begin(
         }
         tokio::select! {
             Some((slot, begun)) = asked.next() => {
-                waiting.retain(|s| *s != slot);
+                waiting.retain(|(s, _)| *s != slot);
                 match begun {
                     Ok(begun) => {
                         // Those asked earlier and still silent are slow today.
                         let earlier = tried.iter().position(|s| *s == slot).unwrap_or(0);
-                        for slow in waiting.iter().filter(|s| tried.iter().position(|t| t == *s).is_some_and(|at| at < earlier)) {
+                        for (slow, _) in waiting.iter().filter(|(s, since)| since.elapsed() >= IMPATIENT && tried.iter().position(|t| t == s).is_some_and(|at| at < earlier)) {
                             app.lineup.failed(slow, &Failure::new(lineup::SLOW));
                         }
-                        app.lineup.answered(&slot);
                         return Ok((slot, begun));
                     }
                     Err(failure) => {
+                        if failure.status == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE) {
+                            app.lineup.refused_size(&slot, size);
+                        }
                         app.lineup.failed(&slot, &failure);
                         last = Some(failure);
                         more = true;
                     }
                 }
             }
-            () = tokio::time::sleep(IMPATIENT), if asked.len() < AT_ONCE => more = true,
+            () = tokio::time::sleep(patience), if asked.len() < AT_ONCE => more = true,
         }
     }
 }
@@ -1165,6 +1271,19 @@ impl SseLines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_is_not_done_by_saying_so() {
+        for text in ["The calculator is now back to standard mode.", "Calculator is in scientific mode now.", "Okay."] {
+            assert!(only_claims(text, Some(Must::Act)), "{text}");
+        }
+        for text in ["Sorry, I did not get that.", "Which window do you mean?", "I can't find that button."] {
+            assert!(!only_claims(text, Some(Must::Act)), "{text}");
+        }
+        assert!(only_claims("Closed the window.", Some(Must::Admit)) && only_claims("Ho gaya", Some(Must::Admit)));
+        assert!(!only_claims("The screen shows a photo of a cat.", Some(Must::Admit)));
+        assert!(!only_claims("Done.", Some(Must::Answer)) && !only_claims("Done.", None));
+    }
     use crate::context::conversation;
 
     #[test]

@@ -14,6 +14,8 @@ const BIT_FRAMES = 10;
 const ONSET_FRAMES = 3;
 /** The recogniser is meant for short pieces. */
 const LONG_MS = 13_000;
+/** Quiet for this long after a whole command: it is carried out at once. */
+const WHOLE_MS = 380;
 const LONGEST_MS = 18_000;
 /** When only others have talked for this long, begin anew. */
 const OTHERS_MS = 5_000;
@@ -47,6 +49,8 @@ function packed(frames: Float32Array[]): ArrayBuffer {
 
 type Read = {
   text: string;
+  /** It is a whole command that can be carried out as it is. */
+  whole?: boolean;
   /** If the user's voice is known: whether it was heard. */
   mine?: boolean;
   /** The user has stopped, and somebody else goes on talking. */
@@ -54,8 +58,8 @@ type Read = {
 };
 
 /** Sends the next bit of a sentence and gives what it says so far. */
-async function read(id: string, frames: Float32Array[], end: boolean): Promise<Read> {
-  const reply = await fetch(`/api/workspace/hear/${id}?end=${end}`, {
+async function read(id: string, frames: Float32Array[], end: boolean, pause = false): Promise<Read> {
+  const reply = await fetch(`/api/workspace/hear/${id}?end=${end}&pause=${pause}`, {
     method: "POST",
     headers: { "Content-Type": "application/octet-stream" },
     body: packed(frames),
@@ -131,7 +135,8 @@ type Hearing = {
   onOther?(): void;
   /** The sentence so far, while it is being spoken. */
   onLive(text: string): void;
-  onSentence(text: string): void;
+  /** `whole`: a command that needs nothing more. */
+  onSentence(text: string, whole: boolean): void;
   onError(error: Error): void;
   /** Something else took the microphone. */
   onTaken(): void;
@@ -167,12 +172,23 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
     .then((voice) => voice.learned === true)
     .catch(() => false);
   let spoke = false;
+  /** Whether this pause was already looked at. */
+  let asked = false;
   /** The sentence being spoken, for the recogniser, and how much of it was sent. */
   let id = "";
   let sent = 0;
   let sending: Promise<unknown> | undefined;
   let waiting = 0;
   let order: Promise<void> = Promise.resolve();
+
+  /** The sentence is known already. The recogniser forgets it by itself. */
+  const drop = () => {
+    sentence = undefined;
+    sending = undefined;
+    lead = [];
+    loud = quiet = total = sent = 0;
+    asked = false;
+  };
 
   const end = () => {
     const said = sentence!;
@@ -188,7 +204,7 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
       .then(() => before)
       .then(() => read(name, said.slice(from), true))
       .then(
-        ({ text, mine }) => {
+        ({ text, mine, whole = false }) => {
           waiting--;
           if (mine === false) {
             if (!closed) hearing.onOther?.();
@@ -196,7 +212,7 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
           }
           // Steady noise, not speech: from now on count it as silence.
           if (!text) floor = Math.max(floor, Math.min(average, 0.05));
-          if (!closed) hearing.onSentence(text);
+          if (!closed) hearing.onSentence(text, whole);
         },
         (error) => {
           waiting--;
@@ -207,17 +223,25 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
 
   const live = () => {
     // One bit at a time, in order. What was said meanwhile goes with the next.
-    if (sending || !sentence || sentence.length - sent < BIT_FRAMES) return;
+    const pause = !asked && quiet * FRAME_MS >= WHOLE_MS;
+    if (sending || !sentence || (!pause && sentence.length - sent < BIT_FRAMES)) return;
+    asked ||= pause;
     const now = sentence;
     const from = sent;
     sent = now.length;
-    const mine: Promise<unknown> = read(id, now.slice(from), false)
-      .then(({ text, mine: own, over }) => {
+    const mine: Promise<unknown> = read(id, now.slice(from), false, pause)
+      .then(({ text, mine: own, over, whole }) => {
         if (closed || sentence !== now) return;
         filtered = own !== undefined;
         if (own && !spoke) {
           spoke = true;
           hearing.onStart?.();
+        }
+        // Unless the user went on meanwhile.
+        if (whole && quiet * FRAME_MS >= WHOLE_MS) {
+          drop();
+          hearing.onSentence(text, true);
+          return;
         }
         if (text) hearing.onLive(text);
         if (own ? over : filtered && now.length * FRAME_MS > OTHERS_MS) end();
@@ -242,6 +266,7 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
       if (loud < ONSET_FRAMES) return;
       sentence = lead;
       id = crypto.randomUUID();
+      asked = false;
       lead = [];
       spoke = false;
       if (!filtered) hearing.onStart?.();
@@ -250,6 +275,7 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
     sentence.push(frame);
     total += level;
     quiet = isLoud ? 0 : quiet + 1;
+    if (isLoud) asked = false;
     const length = sentence.length * FRAME_MS;
     const silence = quiet * FRAME_MS;
     if (silence > hearing.pauseMs || (length > LONG_MS && silence > 200) || length > LONGEST_MS) end();

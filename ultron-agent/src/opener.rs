@@ -256,6 +256,20 @@ pub struct Opener {
     apps: Mutex<Vec<(String, String)>>,
 }
 
+/// The program of an installed browser, from where Windows notes it.
+fn browser_program(name: &str) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let exe = [("Google Chrome", "chrome.exe"), ("Brave", "brave.exe"), ("Microsoft Edge", "msedge.exe"), ("Firefox", "firefox.exe")]
+        .iter().find(|(app, _)| app.eq_ignore_ascii_case(name.trim()))?.1;
+    ["HKCU", "HKLM"].iter().find_map(|root| {
+        let key = format!(r"{root}\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe}");
+        let said = std::process::Command::new("reg.exe").args(["query", &key, "/ve"]).creation_flags(0x0800_0000).output().ok()?;
+        let said = String::from_utf8_lossy(&said.stdout).into_owned();
+        let path = PathBuf::from(said.split_once("REG_SZ")?.1.lines().next()?.trim().trim_matches('"'));
+        (path.is_file() && path.file_name().is_some_and(|f| f.eq_ignore_ascii_case(exe))).then_some(path)
+    })
+}
+
 impl Opener {
     /// Windows' own list of what the Start menu can start.
     pub async fn refresh(&self) {
@@ -350,6 +364,8 @@ impl Opener {
     pub fn start(&self, target: &Target) -> Result<(), String> {
         // Not through cmd, which would read `&` as a second command.
         let mut command = match target {
+            // The app list may do nothing for a browser that updated itself.
+            Target::App { name, .. } if browser_program(name).is_some() => Command::new(browser_program(name).unwrap_or_default()),
             Target::App { id, .. } => {
                 let mut c = Command::new("explorer.exe");
                 c.arg(format!("shell:AppsFolder\\{id}"));
@@ -366,6 +382,8 @@ impl Opener {
                 c
             }
         };
+        // A browser writes its own notes into the output otherwise.
+        command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         command.spawn().map(|_| ()).map_err(|e| format!("Windows could not open it: {e}"))
     }
 }

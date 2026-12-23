@@ -17,8 +17,8 @@ const NOISE = /^(you|thank you|thanks|bye|uh|um|hm+)[ .!]*$/i;
 
 /** Quiet after your last words before Ultron answers. Pauses to think are short;
  * one that comes in the middle of a sentence is given longer. */
-const DONE_MS = 800;
-const UNFINISHED_MS = 2000;
+const DONE_MS = 350;
+const UNFINISHED_MS = 1500;
 const UNFINISHED =
   /(,|\b(and|or|but|so|because|then|if|when|while|that|which|to|of|for|from|with|in|on|at|by|the|a|an|my|your|is|are|was|like|also|about|um|uh|aur|ki|ke|ka|toh|lekin))[ .…]*$/i;
 /** Adding to a question this soon after it was sent makes it one question. */
@@ -180,7 +180,7 @@ export function VoicePage({
   };
 
   // What was heard is judged by what Ultron is doing at that moment.
-  const hear = (text: string, finished: boolean) => {
+  const hear = (text: string, finished: boolean, whole = false) => {
     if (!text) {
       setLive("");
       if (finished) waitForMore();
@@ -200,6 +200,8 @@ export function VoicePage({
     // in the room cannot break off a task.
     if (turn && !talking) {
       const early = Date.now() - sent.current.at < ADD_MS && !answer && !acted;
+      // A command said meanwhile comes next.
+      if (whole && finished && !early) return setQueued(text);
       if (!early || wordsOf(text).length < 2) return;
       const before = sent.current.text;
       replacing.current = true;
@@ -212,7 +214,8 @@ export function VoicePage({
     if (!finished) return setLive(text);
     setLive("");
     if (!NOISE.test(text)) collect(joined(collected.current, text));
-    waitForMore();
+    if (whole) sendNow.current();
+    else waitForMore();
   };
   const hearNow = useRef(hear);
   hearNow.current = hear;
@@ -222,7 +225,7 @@ export function VoicePage({
     setMicrophone("opening");
     try {
       ears.current = await openEars({
-        pauseMs: 800,
+        pauseMs: 600,
         onStart: () => hold(),
         onOther: () => {
           setIgnored(true);
@@ -230,7 +233,7 @@ export function VoicePage({
           ignoring.current = setTimeout(() => setIgnored(false), 2000);
         },
         onLive: (text) => hearNow.current(text, false),
-        onSentence: (text) => hearNow.current(text, true),
+        onSentence: (text, whole) => hearNow.current(text, true, whole),
         onError: (error) => setProblem(`That could not be understood: ${error.message}`),
         onTaken: () => setMicrophone("off"),
       });

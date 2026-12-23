@@ -52,6 +52,27 @@ pub fn all(app: &App) -> Vec<Value> {
     list
 }
 
+pub const MORE: &str = "more_tools";
+
+/// The few tools for something spoken. `say` saves asking the model once more
+/// only to hear that it is done.
+pub fn brief(app: &App) -> Value {
+    // Saving a note waits for a yes, and what was misheard is easily taken for one.
+    const FEW: [&str; 4] = [pilot::OPEN, pilot::ACT, pilot::LOOK, "web_search"];
+    let mut list: Vec<Value> = all(app).into_iter().filter(|d| FEW.contains(&name(d)) && app.toolbox.is_on(name(d))).collect();
+    for tool in &mut list {
+        if [pilot::OPEN, pilot::ACT].contains(&name(tool)) {
+            tool["function"]["parameters"]["properties"]["say"] = json!({"type": "string",
+                "description": "Only if this call completes all that was asked: the short sentence to say to the user then. Leave it out if you must see the result first."});
+        }
+    }
+    list.push(json!({"type": "function", "function": {"name": MORE,
+        "description": "Get all other tools: work inside websites, files and folders, shell commands, drawing, taking and watching screenshots, \
+            saving and finding notes, the agent team. Call it at once if the task needs any of these.",
+        "parameters": {"type": "object", "properties": {}}}}));
+    json!(list)
+}
+
 pub fn name(definition: &Value) -> &str {
     definition["function"]["name"].as_str().unwrap_or_default()
 }

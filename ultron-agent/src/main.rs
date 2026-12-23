@@ -129,6 +129,12 @@ impl App {
 
     /// The agent's instruction files (the ones QwenPaw loads by default)
     /// plus where its tools run.
+    /// Instructions for something spoken, short so that the answer comes soon.
+    pub fn quick_prompt(&self) -> String {
+        let note = |name: &str, most| std::fs::read_to_string(self.tools.agent_dir.join(name)).map(|t| context::clip(&t, most).to_string()).unwrap_or_default();
+        format!("{}\n\nToday is {}.\n{}\n{}", agents::QUICK, chrono::Local::now().format("%A, %-d %B %Y, %-I:%M %p"), note("PROFILE.md", 600), note("MEMORY.md", 1_200))
+    }
+
     pub fn system_prompt(&self) -> String {
         let mut parts: Vec<String> = ["AGENTS.md", "SOUL.md", "PROFILE.md"]
             .iter()

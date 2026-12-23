@@ -155,6 +155,23 @@ pub fn request(system: &str, history: &[Value], summary: Option<&Summary>) -> Ve
     messages
 }
 
+/// A small request for something spoken: of the last turns only what was said,
+/// and the turn at hand whole.
+pub fn brief(system: &str, history: &[Value]) -> Vec<Value> {
+    let asked: Vec<usize> = (0..history.len()).filter(|&i| history[i]["role"] == "user" && !is_screen_message(&history[i])).collect();
+    let now = asked.last().copied().unwrap_or(0);
+    let from = asked.iter().rev().nth(3).copied().unwrap_or(0);
+    let mut messages = vec![json!({"role": "system", "content": system})];
+    for item in history[from..now].iter().filter(|m| m["type"] == "message" && !is_screen_message(m)) {
+        let said = message_text(item);
+        if !said.trim().is_empty() {
+            messages.push(json!({"role": item["role"], "content": clip(&said, 300)}));
+        }
+    }
+    messages.extend(conversation(&history[now..]));
+    messages
+}
+
 /// Older turns to fold into a new summary, and where the kept turns start.
 pub struct Plan {
     pub transcript: String,

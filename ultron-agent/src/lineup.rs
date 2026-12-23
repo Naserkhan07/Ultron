@@ -86,6 +86,10 @@ pub struct Lineup {
     resting: Mutex<HashMap<String, Instant>>,
     /// How often in a row a model was too slow.
     slow: Mutex<HashMap<String, u32>>,
+    /// How soon a model usually begins, in seconds.
+    pace: Mutex<HashMap<String, f32>>,
+    /// Requests of so many bytes were too large for it.
+    too_large: Mutex<HashMap<String, usize>>,
     /// Caught thinking while thinking is off, and passed over until then.
     thinkers: Mutex<HashMap<String, Instant>>,
 }
@@ -173,7 +177,52 @@ impl Lineup {
             let seed = |p: &str, m: &str| Entry { slot: ModelSlot { provider_id: p.into(), model: m.into() }, sees: false, own: false };
             vec![seed("kilo", "kilo-auto/free"), seed("openrouter", "openrouter/free")]
         });
-        Self { path, line: Mutex::new(line), resting: Default::default(), slow: Default::default(), thinkers: Default::default() }
+        Self { path, line: Mutex::new(line), resting: Default::default(), slow: Default::default(), pace: Default::default(), too_large: Default::default(), thinkers: Default::default() }
+    }
+
+    /// The next model for something spoken, where every second counts: the one
+    /// that usually begins soonest. `size` is that of the request in bytes.
+    pub fn next_for(&self, tried: &[ModelSlot], pictures: bool, thinking: &Thinking, quick: bool, size: usize) -> Option<Entry> {
+        let mut passed = tried.to_vec();
+        {
+            let too_large = self.too_large.lock().unwrap();
+            let line = self.line.lock().unwrap();
+            passed.extend(line.iter().filter(|e| too_large.get(&key(&e.slot.provider_id, &e.slot.model)).is_some_and(|most| size >= *most)).map(|e| e.slot.clone()));
+        }
+        let first = self.next(&passed, pictures, thinking).or_else(|| self.next(tried, pictures, thinking))?;
+        if !quick || pictures {
+            return Some(first);
+        }
+        let now = Instant::now();
+        // In the same order as `next`, or the two could wait for each other.
+        let caught = self.thinkers.lock().unwrap();
+        let resting = self.resting.lock().unwrap();
+        let line = self.line.lock().unwrap();
+        let left = |name: &str| resting.get(name).is_some_and(|t| *t > now);
+        line.iter()
+            .filter(|e| {
+                let name = key(&e.slot.provider_id, &e.slot.model);
+                !passed.contains(&e.slot) && !left(&name) && !left(&key(&e.slot.provider_id, "*"))
+                    && (thinking.on() || !thinking.always(&e.slot.model) && !caught.get(&name).is_some_and(|t| *t > now))
+            })
+            .min_by(|a, b| self.pace(&a.slot).total_cmp(&self.pace(&b.slot)))
+            .cloned()
+            .or(Some(first))
+    }
+
+    fn pace(&self, slot: &ModelSlot) -> f32 {
+        let measured = self.pace.lock().unwrap().get(&key(&slot.provider_id, &slot.model)).copied();
+        // Known to be quick, until it is measured.
+        measured.unwrap_or(match slot.provider_id.as_str() {
+            "groq" | "cerebras" => 0.5,
+            "google-free" if slot.model.contains("lite") => 1.0,
+            _ => 2.5,
+        })
+    }
+
+    fn measured(&self, slot: &ModelSlot, seconds: f32) {
+        let before = self.pace(slot);
+        self.pace.lock().unwrap().insert(key(&slot.provider_id, &slot.model), before * 0.6 + seconds * 0.4);
     }
 
     /// The next model to ask: the first that is not resting. If all are, the
@@ -215,7 +264,14 @@ impl Lineup {
         seats
     }
 
-    pub fn answered(&self, slot: &ModelSlot) {
+    /// `size` is that of the request in bytes.
+    pub fn refused_size(&self, slot: &ModelSlot, size: usize) {
+        self.too_large.lock().unwrap().entry(key(&slot.provider_id, &slot.model)).and_modify(|s| *s = size.min(*s)).or_insert(size);
+    }
+
+    /// It began to answer after so long.
+    pub fn answered(&self, slot: &ModelSlot, after: Duration) {
+        self.measured(slot, after.as_secs_f32());
         self.slow.lock().unwrap().remove(&key(&slot.provider_id, &slot.model));
     }
 
@@ -224,6 +280,14 @@ impl Lineup {
             println!("{} {} thinks; next model", slot.provider_id, slot.model);
             let day = Duration::from_secs(24 * 3600);
             self.thinkers.lock().unwrap().insert(key(&slot.provider_id, &slot.model), Instant::now() + day);
+            return;
+        }
+        if failure.said == SLOW {
+            self.measured(slot, 9.0);
+        }
+        // Only that request was too large; `refused_size` remembers it.
+        if failure.status == Some(StatusCode::PAYLOAD_TOO_LARGE) {
+            println!("{} {} takes only smaller requests; next model", slot.provider_id, slot.model);
             return;
         }
         let (all, mut time) = rest(failure);
@@ -478,7 +542,7 @@ mod tests {
     }
 
     fn lineup(entries: Vec<Entry>) -> Lineup {
-        Lineup { path: PathBuf::new(), line: Mutex::new(entries), resting: Default::default(), slow: Default::default(), thinkers: Default::default() }
+        Lineup { path: PathBuf::new(), line: Mutex::new(entries), resting: Default::default(), slow: Default::default(), pace: Default::default(), too_large: Default::default(), thinkers: Default::default() }
     }
 
     fn refused(status: u16, said: &str) -> Failure {
@@ -550,6 +614,23 @@ mod tests {
         assert_eq!(next(&all, false), "");
         assert!(line.excuse(None).contains("15 minutes") && !line.excuse(None).contains("429"));
         assert!(line.excuse(Some(&Failure::new(OFFLINE))).contains("internet"));
+    }
+
+    #[test]
+    fn asks_the_quickest_first_when_something_was_spoken() {
+        let entry = |p: &str, m: &str| Entry { slot: ModelSlot { provider_id: p.into(), model: m.into() }, sees: false, own: false };
+        let line = lineup(vec![entry("kilo", "a"), entry("google-free", "b-lite"), entry("groq", "c")]);
+        let next = |tried: &[ModelSlot], quick, size| line.next_for(tried, false, &quiet(), quick, size).unwrap().slot;
+        assert_eq!((next(&[], false, 9).model.as_str(), next(&[], true, 9).model.as_str()), ("a", "c"));
+        let groq = next(&[], true, 9);
+        line.refused_size(&groq, 20_000);
+        assert_eq!((next(&[], true, 30_000).model.as_str(), next(&[], true, 9_000).model.as_str()), ("b-lite", "c"));
+        for _ in 0..4 {
+            line.answered(&groq, Duration::from_secs(5));
+        }
+        assert_eq!(next(&[], true, 9).model, "b-lite", "it became slow");
+        line.failed(&next(&[], true, 9), &Failure::new(SLOW));
+        assert_eq!(next(&[], true, 9).model, "a");
     }
 
     #[test]

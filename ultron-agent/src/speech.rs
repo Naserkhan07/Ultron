@@ -30,7 +30,7 @@ use crate::{
     App,
     api::{AppState, fail},
     hinglish,
-    instant::{Heard as Mending, Intent, mend, read},
+    instant::{Heard as Mending, Intent, mend, read, read_all},
     media::MAX_UPLOAD,
     onevoice::OneVoice,
 };
@@ -63,6 +63,15 @@ struct Sentence {
     english: (usize, String),
 }
 
+/// How a sentence goes on.
+#[derive(Clone, Copy, PartialEq)]
+enum Now {
+    Going,
+    /// Quiet for a moment.
+    Pause,
+    End,
+}
+
 /// What a sentence says so far.
 #[derive(Default)]
 struct Said {
@@ -70,6 +79,8 @@ struct Said {
     /// If the user's voice is known: whether it was heard, and whether by now
     /// somebody else goes on talking.
     mine: Option<(bool, bool)>,
+    /// It is a whole command that can be carried out as it is.
+    whole: bool,
 }
 
 pub struct Speech {
@@ -208,7 +219,8 @@ impl Speech {
 
     /// The next bit of a sentence that is being spoken, and what it says so
     /// far. At its end the last word is spoken for good and it is forgotten.
-    fn hear(&self, id: &str, sound: &[f32], end: bool, check: &dyn Fn(&str) -> Mending) -> Result<Said, &'static str> {
+    fn hear(&self, id: &str, sound: &[f32], now: Now, check: &dyn Fn(&str) -> Mending) -> Result<Said, &'static str> {
+        let end = now == Now::End;
         let sentence = {
             let mut all = self.sentences.lock().unwrap();
             all.retain(|_, (touched, _)| touched.elapsed() < FORGOTTEN);
@@ -227,7 +239,7 @@ impl Speech {
         }
         if !self.one_voice.is_on() {
             sentence.samples.extend_from_slice(sound);
-            return self.words(sentence, sound, end, check).map(|text| Said { text, mine: None });
+            return self.words(sentence, sound, now, check).map(|(text, whole)| Said { text, mine: None, whole });
         }
         // What the recogniser has not heard yet.
         let mut news = Vec::new();
@@ -253,13 +265,17 @@ impl Speech {
         }
         let mine = Some((sentence.mine, sentence.over));
         if !sentence.mine {
-            return Ok(Said { text: String::new(), mine });
+            return Ok(Said { mine, ..Said::default() });
         }
-        self.words(sentence, &news, end, check).map(|text| Said { text, mine })
+        self.words(sentence, &news, now, check).map(|(text, whole)| Said { text, mine, whole })
     }
 
-    /// The words of a sentence whose next bit is `sound`.
-    fn words(&self, sentence: &mut Sentence, sound: &[f32], end: bool, check: &dyn Fn(&str) -> Mending) -> Result<String, &'static str> {
+    /// The words of a sentence whose next bit is `sound`, and whether they are
+    /// a whole command.
+    fn words(&self, sentence: &mut Sentence, sound: &[f32], now: Now, check: &dyn Fn(&str) -> Mending) -> Result<(String, bool), &'static str> {
+        let end = now == Now::End;
+        // Something to open that nobody knows may be half a name.
+        let whole = |text: &str| check(text) == Mending::Fine && read_all(text).is_some();
         let mut hindi = None;
         if let Some(live) = self.live() {
             let stream = sentence.stream.get_or_insert_with(|| {
@@ -285,19 +301,25 @@ impl Speech {
             hindi = (hinglish::leaning(&text) > 0).then(|| hinglish::roman(&text));
         }
         if let Some(text) = hindi {
-            return Ok(text);
+            let whole = whole(&text);
+            return Ok((text, whole));
         }
         // Less than a second gives wild guesses, and once a second is enough.
         let (read_to, ref known) = sentence.english;
-        if !end && sentence.samples.len() < read_to + RATE * 9 / 10 {
-            return Ok(known.clone());
+        if now == Now::Going && sentence.samples.len() < read_to + RATE * 9 / 10 {
+            return Ok((known.clone(), false));
         }
         sentence.english = (sentence.samples.len(), self.english(&sentence.samples, RATE as i32)?);
         let text = sentence.english.1.clone();
         if !end {
-            return Ok(text);
+            let text = match check(&text) {
+                Mending::Mended(meant) if now == Now::Pause => meant,
+                _ => text,
+            };
+            let whole = now == Now::Pause && whole(&text);
+            return Ok((text, whole));
         }
-        Ok(match check(&text) {
+        let text = match check(&text) {
             Mending::Fine => text,
             Mending::Mended(meant) => meant,
             Mending::Unsure => {
@@ -316,7 +338,9 @@ impl Speech {
                     _ => text,
                 }
             }
-        })
+        };
+        let whole = whole(&text);
+        Ok((text, whole))
     }
 
     /// `text` spoken, written to a WAV file.
@@ -338,6 +362,9 @@ fn stream_text(live: &OnlineRecognizer, stream: &OnlineStream) -> String {
 struct Heard {
     #[serde(default)]
     end: bool,
+    /// The user has paused: read all of it now, to see if it is a whole command.
+    #[serde(default)]
+    pause: bool,
 }
 
 /// A sentence in bits, while it is spoken: 16-bit samples, 16,000 a second.
@@ -346,12 +373,12 @@ async fn hear(state: AppState, Address(id): Address<String>, Query(heard): Query
     let app = state.0.clone();
     let text = tokio::task::spawn_blocking(move || {
         let opener = &app.pilot.opener;
-        app.speech.hear(&id, &samples, heard.end, &|text| mend(text, &|name| opener.knows(name), &|name| opener.sounds_like(name)))
+        app.speech.hear(&id, &samples, if heard.end { Now::End } else if heard.pause { Now::Pause } else { Now::Going }, &|text| mend(text, &|name| opener.knows(name), &|name| opener.sounds_like(name)))
     })
     .await;
     match text.unwrap_or(Err("the recording could not be read")) {
-        Ok(Said { text, mine: None }) => Json(json!({"text": text})).into_response(),
-        Ok(Said { text, mine: Some((mine, over)) }) => Json(json!({"text": text, "mine": mine, "over": over})).into_response(),
+        Ok(Said { text, mine: None, whole }) => Json(json!({"text": text, "whole": whole})).into_response(),
+        Ok(Said { text, mine: Some((mine, over)), whole }) => Json(json!({"text": text, "whole": whole, "mine": mine, "over": over})).into_response(),
         Err(why) => fail(StatusCode::BAD_REQUEST, why),
     }
 }
@@ -478,11 +505,11 @@ mod tests {
             let (mut behind, mut live) = (0.0f32, Vec::new());
             for bit in sound.chunks(RATE / 3) {
                 let begun = Instant::now();
-                live.push(speech.hear("a", bit, false, &|_| Mending::Fine).unwrap().text);
+                live.push(speech.hear("a", bit, Now::Going, &|_| Mending::Fine).unwrap().text);
                 behind = (behind + begun.elapsed().as_secs_f32() - bit.len() as f32 / RATE as f32).max(0.0);
             }
             let begun = Instant::now();
-            let said = speech.hear("a", &[], true, &|_| Mending::Fine).unwrap();
+            let said = speech.hear("a", &[], Now::End, &|_| Mending::Fine).unwrap();
             let text = format!("{} {:?}", said.text, said.mine);
             live.dedup();
             println!("{}: {text}\n    after the pause {:.2}s; live: {}", file.file_stem().unwrap().to_string_lossy(), behind + begun.elapsed().as_secs_f32(), live.join(" > "));

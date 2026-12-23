@@ -84,11 +84,17 @@ impl Protocol {
                         }
                     }
                 }
-                // Only Gemini uses these.
+                // Only Gemini uses these, here in a place of its own. A call that
+                // another model made has none; Google gives this value for it.
+                let google = reqwest::Url::parse(root).is_ok_and(|u| u.host_str().is_some_and(|h| h.ends_with("googleapis.com")));
                 for message in body["messages"].as_array_mut().into_iter().flatten() {
                     if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                        for call in calls {
-                            call.as_object_mut().map(|c| c.remove("signature"));
+                        for (i, call) in calls.iter_mut().enumerate() {
+                            let kept = call.as_object_mut().and_then(|c| c.remove("signature"));
+                            let signature = kept.or_else(|| (i == 0).then(|| json!("skip_thought_signature_validator")));
+                            if let (true, Some(signature)) = (google, signature) {
+                                call["extra_content"] = json!({"google": {"thought_signature": signature}});
+                            }
                         }
                     }
                 }
@@ -481,6 +487,10 @@ mod tests {
     fn openai_requests_keep_no_gemini_signature() {
         let (_, body, _) = Protocol::OpenAi.request("http://x/v1", chat("m"), &Map::new());
         assert!(!body.to_string().contains("signature"));
+        let (_, body, _) = Protocol::OpenAi.request("https://generativelanguage.googleapis.com/v1beta/openai", chat("m"), &Map::new());
+        let calls = &body["messages"][2]["tool_calls"];
+        assert_eq!(calls[0]["extra_content"]["google"]["thought_signature"], "sig");
+        assert!(calls[0].get("signature").is_none() && calls[1].get("extra_content").is_none());
     }
 
     #[test]

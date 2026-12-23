@@ -237,6 +237,8 @@ pub fn definitions() -> Vec<Value> {
     ]
 }
 
+const BROWSER_NAMES: [&str; 8] = ["chrome", "google chrome", "firefox", "edge", "microsoft edge", "opera", "brave", "safari"];
+
 #[derive(Debug, PartialEq)]
 enum Line {
     Press(usize),
@@ -756,8 +758,19 @@ impl Pilot {
     async fn open(&self, desktop: &Desktop, target: &Target) -> Result<Option<Window>, String> {
         let before = desktop.windows().await.unwrap_or_default();
         let front = before.iter().find(|w| w.front).map(|w| w.id.clone());
-        self.opener.start(target)?;
         let words: Vec<String> = target.name().to_lowercase().split_whitespace().filter(|w| w.len() > 2).map(String::from).collect();
+        // Open already: only to the front, which takes no time.
+        // Its title ends with its name; a web page about it has the browser's.
+        let name = target.name().to_lowercase();
+        if let (Target::App { .. }, false) = (target, words.is_empty())
+            && let Some(there) = before.iter().find(|w| !place(w).is_ultron() && w.title.to_lowercase().ends_with(&name))
+            && winctl::raise(&there.id).await.is_ok()
+        {
+            let there = Window { front: true, minimized: false, ..there.clone() };
+            self.screen.lock().unwrap().window = Some(there.clone());
+            return Ok(Some(there));
+        }
+        self.opener.start(target)?;
         for turn in 0..40 {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let Ok(windows) = desktop.windows().await else { continue };
@@ -1334,9 +1347,17 @@ impl Pilot {
                     true => what,
                     false => self.opener.sounds_like(&what).unwrap_or(what),
                 };
-                let target = self.opener.find(&what).await.ok()?;
+                let (target, other) = match self.opener.find(&what).await {
+                    Ok(target) => (target, false),
+                    // A browser that is not there: the user's own will do.
+                    Err(_) if BROWSER_NAMES.contains(&what.to_lowercase().as_str()) => (self.opener.find("browser").await.ok()?, true),
+                    Err(_) => return None,
+                };
                 let _hands = self.hands.lock().await;
-                let result = self.open(desktop, &target).await.and_then(|w| opened(&target, w));
+                let mut result = self.open(desktop, &target).await.and_then(|w| opened(&target, w));
+                if other && result.is_ok() {
+                    result = Ok(format!("{what} is not installed, so I opened your browser."));
+                }
                 Some((OPEN, json!({"what": target.name()}), result))
             }
             Intent::Search { youtube, query } => {
@@ -1436,7 +1457,14 @@ impl Pilot {
             Intent::Click { how, what } => {
                 let _hands = self.hands.lock().await;
                 let window = self.current(&desktop.windows().await.ok()?).or_else(desktop_window)?;
-                let element = match self.spoken(desktop, &window, &what).await? {
+                let found = self.spoken(desktop, &window, &what).await;
+                // "Click on Brave" with no Brave in sight: the app is meant.
+                if found.is_none() && how != Click::Right && self.opener.knows(&what) {
+                    let target = self.opener.find(&what).await.ok()?;
+                    let result = self.open(desktop, &target).await.and_then(|w| opened(&target, w));
+                    return Some((OPEN, json!({"what": target.name()}), result));
+                }
+                let element = match found? {
                     Ok(element) => element,
                     Err(which) => return Some((ACT, json!({"commands": [format!("press \"{what}\"")]}), Err(which))),
                 };
