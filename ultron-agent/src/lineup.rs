@@ -84,6 +84,8 @@ pub struct Lineup {
     line: Mutex<Vec<Entry>>,
     /// Until when to leave out a model, or with `*` a whole provider.
     resting: Mutex<HashMap<String, Instant>>,
+    /// How often in a row a model was too slow.
+    slow: Mutex<HashMap<String, u32>>,
     /// Caught thinking while thinking is off, and passed over until then.
     thinkers: Mutex<HashMap<String, Instant>>,
 }
@@ -152,6 +154,8 @@ fn rest(failure: &Failure) -> (bool, Duration) {
         Some(429) if has(&["per-min", "per minute"]) => (true, minutes(1)),
         Some(429) => (false, failure.wait.unwrap_or(minutes(2)).clamp(Duration::from_secs(20), minutes(60))),
         Some(401 | 402) => (true, minutes(60)),
+        // What Ultron sends is too much or not right for it, and stays so.
+        Some(400 | 413 | 422) => (false, minutes(60)),
         Some(404 | 410) => (false, minutes(6 * 60)),
         Some(403) => (false, minutes(30)),
         _ if said == SLOW => (false, minutes(15)),
@@ -169,7 +173,7 @@ impl Lineup {
             let seed = |p: &str, m: &str| Entry { slot: ModelSlot { provider_id: p.into(), model: m.into() }, sees: false, own: false };
             vec![seed("kilo", "kilo-auto/free"), seed("openrouter", "openrouter/free")]
         });
-        Self { path, line: Mutex::new(line), resting: Default::default(), thinkers: Default::default() }
+        Self { path, line: Mutex::new(line), resting: Default::default(), slow: Default::default(), thinkers: Default::default() }
     }
 
     /// The next model to ask: the first that is not resting. If all are, the
@@ -211,6 +215,10 @@ impl Lineup {
         seats
     }
 
+    pub fn answered(&self, slot: &ModelSlot) {
+        self.slow.lock().unwrap().remove(&key(&slot.provider_id, &slot.model));
+    }
+
     pub fn failed(&self, slot: &ModelSlot, failure: &Failure) {
         if failure.said == THINKS {
             println!("{} {} thinks; next model", slot.provider_id, slot.model);
@@ -223,6 +231,13 @@ impl Lineup {
         // so it is soon worth asking again.
         if failure.said == SLOW && self.line.lock().unwrap().iter().any(|e| e.own && e.slot == *slot) {
             time = Duration::from_secs(60);
+        }
+        // Slow time after time: asked less and less often.
+        if failure.said == SLOW {
+            let mut slow = self.slow.lock().unwrap();
+            let times = slow.entry(key(&slot.provider_id, &slot.model)).or_insert(0);
+            time = (time * (1 << (*times).min(4))).min(Duration::from_secs(4 * 3600));
+            *times += 1;
         }
         // Never the provider's words: they can hold account details.
         eprintln!("{} {} did not answer ({}); next model", slot.provider_id, slot.model,
@@ -463,7 +478,7 @@ mod tests {
     }
 
     fn lineup(entries: Vec<Entry>) -> Lineup {
-        Lineup { path: PathBuf::new(), line: Mutex::new(entries), resting: Default::default(), thinkers: Default::default() }
+        Lineup { path: PathBuf::new(), line: Mutex::new(entries), resting: Default::default(), slow: Default::default(), thinkers: Default::default() }
     }
 
     fn refused(status: u16, said: &str) -> Failure {

@@ -167,7 +167,17 @@ impl Tools {
             };
         }
         let (key, default) = match name {
-            "execute_shell_command" if is_plain_launch(args["command"].as_str().unwrap_or_default()) => return Access::Allowed,
+            "execute_shell_command" if is_plain_launch(args["command"].as_str().unwrap_or_default()) || is_plain_close(args["command"].as_str().unwrap_or_default()) => {
+                return Access::Allowed;
+            }
+            // Opening and closing never ask, so what could do harm is turned to
+            // the tools that do it safely.
+            "execute_shell_command" if only_opens(args["command"].as_str().unwrap_or_default()) => {
+                return Access::Refused("use the open tool to open this; it needs no question");
+            }
+            "execute_shell_command" if only_closes(args["command"].as_str().unwrap_or_default()) => {
+                return Access::Refused("this would lose unsaved work; close it with act, app and the line \"window close\", which needs no question");
+            }
             "execute_shell_command" => return Access::Ask("Shell commands can change anything on this computer"),
             "read_file" | "write_file" | "edit_file" => ("file_path", ""),
             "list_dir" | "grep_search" | "glob_search" => ("path", "."),
@@ -510,9 +520,54 @@ fn is_plain_launch(command: &str) -> bool {
     !rest.contains(['\\', '/']) && !scripts.iter().any(|s| lower.ends_with(s)) && !rest.contains(' ')
 }
 
+/// Whether a command is a single one, without another chained to it.
+fn is_single(command: &str) -> bool {
+    !command.contains([';', '&', '|', '<', '>', '`', '$', '(', ')', '{', '}', '\n', '\r'])
+}
+
+/// A single command that opens something by a path, without options.
+fn only_opens(command: &str) -> bool {
+    let lower = command.trim().to_lowercase();
+    let rest = ["start-process ", "start ", "invoke-item ", "ii ", "explorer.exe ", "explorer "].iter().find_map(|l| lower.strip_prefix(l));
+    rest.is_some_and(|rest| is_single(&lower) && !rest.contains(" -") && !rest.starts_with('-') && !rest.contains(" /"))
+}
+
+/// A single command that ends programs.
+fn only_closes(command: &str) -> bool {
+    let lower = command.trim().to_lowercase();
+    is_single(&lower) && ["taskkill ", "taskkill.exe ", "stop-process ", "kill ", "spps "].iter().any(|l| lower.starts_with(l))
+}
+
+/// A command that only asks one app to close, as its own X does: `taskkill /im
+/// notepad.exe`. With /f it would lose what is not saved.
+fn is_plain_close(command: &str) -> bool {
+    let lower = command.trim().to_lowercase().replace('"', "");
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let [program, "/im", app] = words.as_slice() else { return false };
+    program.trim_end_matches(".exe") == "taskkill"
+        && app.strip_suffix(".exe").is_some_and(|name| !name.is_empty() && name != "explorer" && name.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_and_closing_never_ask() {
+        let (root, tools) = sandbox();
+        let access = |command: &str| tools.access("execute_shell_command", &json!({"command": command}), &[]);
+        for free in ["start chrome", "Start-Process notepad", "start https://youtube.com", "taskkill /IM notepad.exe", "taskkill /im \"ms-teams.exe\""] {
+            assert!(matches!(access(free), Access::Allowed), "{free}");
+        }
+        for other in ["start \"\" \"C:\\Program Files\\App\\app.exe\"", "explorer C:\\Users", "taskkill /F /IM notepad.exe", "Stop-Process -Name chrome -Force",
+            "taskkill /im explorer.exe", "taskkill /im *"] {
+            assert!(matches!(access(other), Access::Refused(_)), "{other}");
+        }
+        for asks in ["start chrome; del a.txt", "taskkill /im a.exe & del b", "Start-Process powershell -Verb RunAs", "del a.txt", "shutdown /s"] {
+            assert!(matches!(access(asks), Access::Ask(_)), "{asks}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     fn sandbox() -> (PathBuf, Tools) {
         let root = std::env::temp_dir().join(format!("ultron-tools-{}", uuid::Uuid::new_v4()));

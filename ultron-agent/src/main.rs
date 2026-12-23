@@ -12,6 +12,7 @@ mod desktop;
 mod draw;
 mod finder;
 mod gate;
+mod hinglish;
 mod instant;
 mod mcp;
 mod mcp_api;
@@ -25,6 +26,7 @@ mod provider_api;
 mod skill_api;
 mod skills;
 mod speech;
+mod onevoice;
 mod opener;
 mod pilot;
 mod providers;
@@ -166,6 +168,7 @@ const USES_THE_PC: &str = "You can see and use this PC yourself. open starts app
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    winctl::real_pixels();
     takeover::start();
     let args = Args::parse();
     let home = dirs::home_dir().context("no home folder")?;
@@ -216,7 +219,7 @@ async fn main() -> anyhow::Result<()> {
             .build()?,
         tools: tools::Tools { workspace: workspace.clone(), off_limits, agent_dir: agent_dir.clone() },
         approvals: Default::default(),
-        speech: Arc::new(speech::Speech::new(args.speech_dir)),
+        speech: Arc::new(speech::Speech::new(args.speech_dir, data_dir.join("my-voice.wav"))),
         media: media::Media { dir: data_dir.join("media") },
         desktop: desktop::Desktop::new(args.desktop_exe),
         vision: vision::Vision::new(),

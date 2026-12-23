@@ -53,7 +53,16 @@ your model when you pause.
 - **Edit or redo:** use the pencil on your message, or the circular arrow under an answer.
 - **Read aloud:** use the speaker under an answer.
 - **Any app:** say what to press in any open app, also a game or a player. Ultron finds the text and the icons in its window with their exact
-  place, on your PC. An icon it does not know it points at first and reads its tip; if there is none, it asks you before pressing.
+  place, on your PC. An icon it does not know it points at first and reads its tip. If there is no tip, it does not press blindly.
+- **Mouse by voice, at once:** say what is written on it: "click Save", "double click Recycle Bin", "right click Desktop", "Save pe click karo".
+  If several have the same name, say which: "click the second Play", "click the top right Close". Also: "move the mouse to Settings",
+  "move the mouse left", "click here", "close the tab", "close this window". These use no AI model, so they are fast. Descriptions
+  such as "click the blue one" still need a model and take longer.
+- **Also at once:** "maximize it", "close it", "click the Windows button", "what's the time", and with Calculator in front
+  "55 plus 23". Several steps in one sentence work too: "open calculator, maximize it and add 20 and 30". If an app's name is
+  misheard, Ultron takes the installed app that sounds like it.
+- Moving the mouse, clicking, dragging, scrolling, and opening or closing apps, tabs and windows never ask, whatever the button says.
+  Ultron still asks before other commands, before pressing Enter where that sends something, and before deleting files with the keyboard.
 - **Tools:** the **All tools** button switches each tool on or off.
 
 | Shortcut | Does |
@@ -172,15 +181,39 @@ says what it can do. Those that can use tools are asked first, before the free m
 
 ## Better speech recognition
 
-Ultron comes with a small recogniser. In our tests with computer voices, a bigger one made about
-half as many mistakes with Indian English in a noisy room. Both run on your PC.
+Ultron comes with a small recogniser that knows only English. Two bigger ones make it much better.
+All of them run on your PC, and your voice is not sent anywhere.
+
+**Hindi and Hinglish (recommended).** Writes the words while you speak, in Latin letters as you
+would type them: "kal subah nau baje yaad dilana". It needs about 1 GB of memory.
+
+1. Download
+   [nemotron-3.5-asr-streaming](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11.tar.bz2)
+   (475 MB).
+2. Unpack it and put its files into `ultron-agent\models\stt-live`, so that
+   `ultron-agent\models\stt-live\encoder.int8.onnx` exists.
+
+**Better English.**
 
 1. Download
    [moonshine-base-en-quantized](https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-base-en-quantized-2026-02-27.tar.bz2)
    (106 MB).
 2. Unpack it into `ultron-agent\models\stt-base`, so that
    `ultron-agent\models\stt-base\encoder_model.ort` exists.
-3. Restart Ultron.
+
+Then restart Ultron. With both, it notices by itself which language you speak.
+
+### Only your voice
+
+Ultron can ignore other people and a TV. It needs two free files (about 100 MB), which run on your PC:
+
+1. Download [VoxLock](https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/sherpa-onnx-voxlock-int8.tar.bz2)
+   (72 MB), unpack it and put `enroll.onnx` and `chunk_int8.onnx` into `ultron-agent\models\voxlock`.
+2. Download the [voice print model](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_CAM++.onnx)
+   (29 MB) and save it in the same folder as `print.onnx`.
+3. Restart Ultron, open Voice Mode, click **Listen only to my voice** and read the text aloud in a quiet room.
+
+If it ignores you too often ("Not your voice, ignored"), click **Learn again** and speak as you normally do.
 
 ## When something goes wrong
 

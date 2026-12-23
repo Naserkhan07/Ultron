@@ -7,7 +7,20 @@
 
 use serde_json::Value;
 
+use crate::instant::Click;
+
 const ACTIONS: &[&str] = &["scroll", "type_text", "press_keys"];
+
+/// Without this Windows gives and takes places as if the screen had no
+/// scaling, and at 150% a click lands far from its button. It has to come
+/// before anything else that has to do with windows or the mouse.
+pub fn real_pixels() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
 
 /// Brings a window to the front. Ids are those of `desktop::Window`.
 pub async fn raise(id: &str) -> Result<(), String> {
@@ -31,8 +44,19 @@ pub async fn mouse_rests() {
 
 /// Moves the real mouse there smoothly and clicks, as a hand would. A hand on
 /// the mouse wins: then nothing is clicked.
-pub async fn click(x: i32, y: i32) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || native::click(x, y)).await.map_err(|e| e.to_string())?
+pub async fn click(x: i32, y: i32, how: Click) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || native::click(x, y, how)).await.map_err(|e| e.to_string())?
+}
+
+/// Where the mouse is, and the size of the main screen.
+pub fn mouse() -> Option<((i32, i32), (i32, i32))> {
+    native::mouse_at()
+}
+
+/// Whether a window is in front, and its edges. Asking Windows itself takes no
+/// time, unlike `Desktop::windows`.
+pub fn state(id: &str) -> Option<(bool, [i32; 4])> {
+    native::state(id)
 }
 
 /// Whether the pen changes direction clearly at `b`.
@@ -49,10 +73,41 @@ pub async fn draw(id: &str, strokes: Vec<Vec<(i32, i32)>>) -> Result<(), String>
     tokio::task::spawn_blocking(move || native::draw(&id, &strokes)).await.map_err(|e| e.to_string())?
 }
 
-/// minimize, maximize, restore or close.
+/// minimize, maximize, restore or close. Succeeds only once it is so.
 pub async fn window(id: &str, what: &str) -> Result<(), String> {
     let (id, what) = (id.to_string(), what.to_string());
-    tokio::task::spawn_blocking(move || native::window(&id, &what)).await.map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || {
+        native::window(&id, &what)?;
+        let wait = |tries: u32| {
+            (0..tries).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                native::window_is(&id, &what)
+            })
+        };
+        if wait(if what == "close" { 50 } else { 20 }) {
+            return Ok(());
+        }
+        // Some apps only listen to the keys.
+        if what == "maximize" && native::raise(&id).is_ok() && native::press(&[0x5B, 0x26]).is_ok() && wait(20) {
+            return Ok(());
+        }
+        Err(match what.as_str() {
+            "close" => "it is still open; it may be asking whether to save something".into(),
+            what => format!("the window did not {what}; it may not allow that"),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The window that holds the icons of the desktop.
+pub fn desktop() -> Option<String> {
+    native::desktop()
+}
+
+/// Whether nothing covers the desktop at this place.
+pub fn is_desktop(x: i32, y: i32) -> bool {
+    native::is_desktop(x, y)
 }
 
 pub async fn run(args: &Value) -> Result<String, String> {
@@ -100,17 +155,18 @@ pub use native::handle;
 mod native {
     use serde_json::Value;
     use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-    use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
         MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
         MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetCursorPos, GetForegroundWindow, IsIconic, IsWindow, PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetCursorPos,
+        GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindowRect, IsIconic,
+        IsWindow, IsWindowVisible, IsZoomed, PostMessageW, WindowFromPoint, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetCursorPos,
         SetForegroundWindow, ShowWindow, WM_CLOSE,
     };
-    use super::parse_keys;
+    use super::{Click, parse_keys};
 
     /// The window behind an id like `w-262954`.
     pub fn handle(id: &str) -> Result<HWND, String> {
@@ -144,9 +200,23 @@ mod native {
         Err("Windows did not let the window come to the front".into())
     }
 
+    pub fn state(id: &str) -> Option<(bool, [i32; 4])> {
+        let hwnd = handle(id).ok()?;
+        let mut at = windows::Win32::Foundation::RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut at) }.ok()?;
+        Some((unsafe { GetForegroundWindow() } == hwnd, [at.left, at.top, at.right, at.bottom]))
+    }
+
+    pub fn mouse_at() -> Option<((i32, i32), (i32, i32))> {
+        let mut at = POINT::default();
+        unsafe {
+            GetCursorPos(&mut at).ok()?;
+            Some(((at.x, at.y), (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))))
+        }
+    }
+
     pub fn glide(x: i32, y: i32) -> bool {
         unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let mut from = POINT::default();
             if GetCursorPos(&mut from).is_err() {
                 return false;
@@ -154,7 +224,7 @@ mod native {
             let mut last = from;
             // A long way takes more steps, so the speed looks like a hand's.
             let distance = f64::from(x - from.x).hypot(f64::from(y - from.y));
-            let steps = ((distance / 45.0) as i32).clamp(8, 24);
+            let steps = ((distance / 70.0) as i32).clamp(4, 13);
             for step in 1..=steps {
                 let mut now = POINT::default();
                 if crate::takeover::stopped() || GetCursorPos(&mut now).is_err() || (now.x - last.x).abs() > 4 || (now.y - last.y).abs() > 4 {
@@ -189,7 +259,7 @@ mod native {
         }
     }
 
-    pub fn click(x: i32, y: i32) -> Result<(), String> {
+    pub fn click(x: i32, y: i32, how: Click) -> Result<(), String> {
         if !glide(x, y) {
             return Err(if crate::takeover::stopped() {
                 crate::takeover::STOPPED.into()
@@ -197,20 +267,25 @@ mod native {
                 super::HAND_ON_MOUSE.into()
             });
         }
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::thread::sleep(std::time::Duration::from_millis(30));
         if crate::takeover::stopped() {
             return Err(crate::takeover::STOPPED.into());
         }
-        send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)])?;
-        std::thread::sleep(std::time::Duration::from_millis(45));
-        send(&[mouse(MOUSEEVENTF_LEFTUP, 0)])
+        let (down, up) = match how {
+            Click::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        };
+        for _ in 0..if how == Click::Double { 2 } else { 1 } {
+            send(&[mouse(down, 0)])?;
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            send(&[mouse(up, 0)])?;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Ok(())
     }
 
     pub fn draw(id: &str, strokes: &[Vec<(i32, i32)>]) -> Result<(), String> {
         let hwnd = handle(id)?;
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
         let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
         // Show the pen coming to the page, then draw.
         if let Some(&(x, y)) = strokes.iter().find_map(|s| s.first())
@@ -280,6 +355,29 @@ mod native {
         Ok(())
     }
 
+    pub fn window_is(id: &str, what: &str) -> bool {
+        let Ok(hwnd) = handle(id) else { return what == "close" };
+        unsafe {
+            match what {
+                "close" => !IsWindowVisible(hwnd).as_bool(),
+                "minimize" => IsIconic(hwnd).as_bool(),
+                "maximize" => IsZoomed(hwnd).as_bool(),
+                _ => !IsIconic(hwnd).as_bool(),
+            }
+        }
+    }
+
+    pub fn desktop() -> Option<String> {
+        let hwnd = unsafe { GetShellWindow() };
+        (!hwnd.is_invalid()).then(|| format!("w-{}", hwnd.0 as isize))
+    }
+
+    pub fn is_desktop(x: i32, y: i32) -> bool {
+        let mut name = [0u16; 64];
+        let length = unsafe { GetClassNameW(GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT), &mut name) } as usize;
+        ["Progman", "WorkerW"].contains(&String::from_utf16_lossy(&name[..length]).as_str())
+    }
+
     fn send(inputs: &[INPUT]) -> Result<(), String> {
         let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent as usize == inputs.len() { Ok(()) } else { Err("Windows blocked the input (a higher-privilege window may be in front)".into()) }
@@ -295,7 +393,7 @@ mod native {
             wVk: VIRTUAL_KEY(vk), wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } } }
     }
 
-    fn press(codes: &[u16]) -> Result<(), String> {
+    pub fn press(codes: &[u16]) -> Result<(), String> {
         let mut inputs: Vec<INPUT> = codes.iter().map(|&c| key(c, 0, KEYBD_EVENT_FLAGS(0))).collect();
         inputs.extend(codes.iter().rev().map(|&c| key(c, 0, KEYEVENTF_KEYUP)));
         send(&inputs)
@@ -320,9 +418,6 @@ mod native {
     }
 
     pub fn act(action: &str, args: &Value) -> Result<String, String> {
-        unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
         match action {
             "scroll" => {
                 if let (Some(x), Some(y)) = (args["x"].as_i64(), args["y"].as_i64()) {
@@ -351,13 +446,31 @@ mod native {
         false
     }
     pub fn mouse_rests() {}
-    pub fn click(_: i32, _: i32) -> Result<(), String> {
+    pub fn state(_: &str) -> Option<(bool, [i32; 4])> {
+        None
+    }
+    pub fn mouse_at() -> Option<((i32, i32), (i32, i32))> {
+        None
+    }
+    pub fn click(_: i32, _: i32, _: crate::instant::Click) -> Result<(), String> {
         Err("this tool works on Windows only".into())
     }
     pub fn draw(_: &str, _: &[Vec<(i32, i32)>]) -> Result<(), String> {
         Err("this tool works on Windows only".into())
     }
     pub fn raise(_: &str) -> Result<(), String> {
+        Err("this tool works on Windows only".into())
+    }
+    pub fn window_is(_: &str, _: &str) -> bool {
+        false
+    }
+    pub fn desktop() -> Option<String> {
+        None
+    }
+    pub fn is_desktop(_: i32, _: i32) -> bool {
+        false
+    }
+    pub fn press(_: &[u16]) -> Result<(), String> {
         Err("this tool works on Windows only".into())
     }
     pub fn window(_: &str, _: &str) -> Result<(), String> {

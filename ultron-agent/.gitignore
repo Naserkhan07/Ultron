@@ -3,3 +3,5 @@
 /launcher/target
 /ui/node_modules
 /models/stt-base
+/models/stt-live
+/models/voxlock

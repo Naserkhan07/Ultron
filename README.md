@@ -92,10 +92,13 @@ fixing common problems.
   providers whose free models answer. Free providers may keep or learn from it.
 - In Voice Mode your words are sent when you pause, so turn the microphone off when you are
   talking to someone else.
+- If you teach Ultron your voice, that recording stays on your PC in `%USERPROFILE%\.ultron\my-voice.wav`. "Turn off" deletes it.
 - Chats, memory and settings are kept in `%USERPROFILE%\.ultron`, and API keys are encrypted.
-- Ultron asks before anything that may not be undone: sending, deleting, buying, signing in, closing
-  an app, running a command, or changing a file outside its own workspace. One "no" stops the rest of
-  that request. Other clicks and typing do not ask.
+- **Clicks never ask**, also not on Send, Pay, Delete or Install. The models are told to press such a button only
+  when you asked for it, but a model can be wrong, so watch it when money or other people are involved.
+- Opening and closing apps, moving the mouse, dragging and typing do not ask either. Ultron still asks before it runs
+  another command, presses Enter where that sends something, deletes files with the keyboard, or changes a file
+  outside its own workspace. One "no" stops the rest of that request.
 - It never fills in passwords or card details, never types into a terminal, and cannot press its own
   Allow button. If you turn to another window while it works, it stops instead of following you.
 - An approved command can do anything your Windows account can, so read it before you allow it.
@@ -103,8 +106,10 @@ fixing common problems.
 
 ## Limits
 
-- Windows only, and speech recognition understands only English.
-- Other people or a TV near the microphone can be picked up too.
+- Windows only. Speech recognition understands English; for Hindi and Hinglish install the bigger recogniser from the
+  [guide](GUIDE.md#better-speech-recognition). Ultron's own voice speaks only English.
+- Other people or a TV near the microphone are picked up too, unless you teach Ultron your voice, see the
+  [guide](GUIDE.md#only-your-voice). It ignores others who talk alone; when somebody talks over you it can still mix up words.
 - Small free models sometimes misuse tools or get things wrong. Check what matters.
 - If all free models are used up, Ultron says when to ask again. More free accounts help.
 - Providers limit free use, for example by requests per day.

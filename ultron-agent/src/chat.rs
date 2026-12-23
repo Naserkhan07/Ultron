@@ -260,7 +260,7 @@ async fn generate(
     }
     // A stop can interrupt between a call and its result; keep the pair complete.
     for call in unanswered(&output) {
-        output.push(tool_result(run, turn_info, output.len(), &call, Err("Stopped by the user".into())));
+        output.push(tool_result(run, turn_info, output.len(), &call, Err("Stopped by the user. This request is over; do not take it up again unless they ask.".into())));
     }
     save(app, &turn.chat_id, &output);
 
@@ -429,17 +429,6 @@ async fn perform(app: &App, turn: &Turn, outside: &[mcp::Offered], call: &ToolCa
         return Err(crate::takeover::STOPPED.into());
     }
     if browser::is_browser_tool(&call.name) {
-        if browser::changes_page(&call.name, &args) {
-            let described = app.browser.describe(&args).await;
-            // What is typed may say "send"; only where it goes matters.
-            let target = if args["action"] == "type" { described.split(": ").next().unwrap_or_default() } else { &described };
-            if let gate::Verdict::Ask(why) = gate::press(target) {
-                let shown = json!({"command": described});
-                if !app.approvals.ask_to_act(&turn.session_id, &call.name, &shown, why).await {
-                    return Err(SAID_NO.into());
-                }
-            }
-        }
         if let Some(element) = browser::presses_enter(&call.name, &args) {
             if app.approvals.refused(&turn.session_id) {
                 return Err(SAID_NO.into());
@@ -711,8 +700,13 @@ async fn converse(
     crate::takeover::clear();
     app.vision.set_live(&turn.session_id, false);
     let goal = team::goal(&turn.text);
-    if goal.is_none() && instantly(app, run, turn, info, output).await {
-        return Ok(());
+    if goal.is_none() {
+        let before = output.len();
+        if instantly(app, run, turn, info, output).await {
+            return Ok(());
+        }
+        // The first steps may be done already; a model does the rest.
+        history.extend_from_slice(&output[before..]);
     }
     let mut system = app.system_prompt();
     // Recall the notes that match this message, with where each came from.
@@ -876,21 +870,39 @@ async fn instantly(app: &App, run: &Run, turn: &Turn, info: &TurnInfo<'_>, outpu
         return false;
     }
     let said = turn.text.trim().strip_prefix(":command[/voice]{name=voice}").unwrap_or(&turn.text);
-    let Some(intent) = instant::read(said) else { return false };
-    let Some((tool, args, result)) = app.pilot.instant(app, intent).await else { return false };
-    let call = ToolCall {
-        id: format!("call_{}", uuid::Uuid::new_v4().simple()),
-        name: tool.into(),
-        arguments: args.to_string(),
-        signature: String::new(),
-    };
-    output.push(tool_request(run, info, output.len(), &call));
-    let answer = match &result {
-        Ok(said) | Err(said) => said.clone(),
-    };
-    output.push(tool_result(run, info, output.len(), &call, result));
+    let Some(steps) = instant::read_all(said) else { return false };
+    let mut answers: Vec<String> = Vec::new();
+    for (at, step) in steps.iter().enumerate() {
+        if crate::takeover::stopped() {
+            break;
+        }
+        if at > 0 && !answers.is_empty() {
+            app.pilot.ready().await;
+        }
+        let Some((tool, args, result)) = app.pilot.instant(app, step.clone()).await else {
+            // A name misheard and then said again: "open gel... open calculator".
+            if steps[at + 1..].iter().any(|later| std::mem::discriminant(later) == std::mem::discriminant(step)) {
+                continue;
+            }
+            return false;
+        };
+        let call = ToolCall {
+            id: format!("call_{}", uuid::Uuid::new_v4().simple()),
+            name: tool.into(),
+            arguments: args.to_string(),
+            signature: String::new(),
+        };
+        output.push(tool_request(run, info, output.len(), &call));
+        let failed = result.is_err();
+        let (Ok(answer) | Err(answer)) = &result;
+        answers.push(answer.clone());
+        output.push(tool_result(run, info, output.len(), &call, result));
+        if failed {
+            break;
+        }
+    }
     let mut block = Block::open(run, "message", info.metadata(output.len()));
-    block.append(run, &answer);
+    block.append(run, &answers.join(" "));
     output.push(block.close(run));
     true
 }
@@ -934,7 +946,7 @@ const SILENCE: Duration = Duration::from_secs(12);
 const FIRST: Duration = Duration::from_secs(9);
 /// A free model that is well begins within two seconds. After this long the
 /// next one is asked as well, and the first to begin gives the answer.
-const IMPATIENT: Duration = Duration::from_millis(2_500);
+const IMPATIENT: Duration = Duration::from_millis(1_800);
 const AT_ONCE: usize = 3;
 
 /// An answer that has begun: what came so far, and the rest of it.
@@ -1059,6 +1071,7 @@ async fn first_to_begin(
                         for slow in waiting.iter().filter(|s| tried.iter().position(|t| t == *s).is_some_and(|at| at < earlier)) {
                             app.lineup.failed(slow, &Failure::new(lineup::SLOW));
                         }
+                        app.lineup.answered(&slot);
                         return Ok((slot, begun));
                     }
                     Err(failure) => {

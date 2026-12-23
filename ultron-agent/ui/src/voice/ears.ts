@@ -1,18 +1,22 @@
 /**
  * The microphone, turned into words while you are still talking. Sound is cut
- * into sentences at your pauses. The sentence being spoken is read again and
- * again as it grows, which gives the live words; nothing leaves this computer.
+ * into sentences at your pauses. The sentence being spoken is sent on bit by bit
+ * and read as it grows, which gives the live words; nothing leaves this computer.
  */
 
 const RATE = 16000;
 const FRAME = 512;
 const FRAME_MS = (FRAME / RATE) * 1000;
 /** Sound kept from before speech is noticed, so the first word is whole. */
-const LEAD_FRAMES = 12;
+const LEAD_FRAMES = 14;
+/** Sent on at once, about a third of a second. */
+const BIT_FRAMES = 10;
 const ONSET_FRAMES = 3;
 /** The recogniser is meant for short pieces. */
 const LONG_MS = 13_000;
 const LONGEST_MS = 18_000;
+/** When only others have talked for this long, begin anew. */
+const OTHERS_MS = 5_000;
 
 const TAP = `registerProcessor("tap", class extends AudioWorkletProcessor {
   constructor() { super(); this.kept = new Float32Array(${FRAME}); this.at = 0; }
@@ -29,40 +33,87 @@ const TAP = `registerProcessor("tap", class extends AudioWorkletProcessor {
 /** How loud the microphone is now, 0 to 1. Read while it listens. */
 export const microphone = { level: 0 };
 
-function wav(frames: Float32Array[]): Blob {
-  const count = frames.length * FRAME;
-  const view = new DataView(new ArrayBuffer(44 + count * 2));
-  const word = (at: number, text: string) => [...text].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
-  word(0, "RIFF");
-  view.setUint32(4, 36 + count * 2, true);
-  word(8, "WAVEfmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, RATE, true);
-  view.setUint32(28, RATE * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  word(36, "data");
-  view.setUint32(40, count * 2, true);
-  let at = 44;
+/** Frames as 16-bit samples. */
+function packed(frames: Float32Array[]): ArrayBuffer {
+  const bytes = new DataView(new ArrayBuffer(frames.length * FRAME * 2));
+  let at = 0;
   for (const frame of frames)
     for (const s of frame) {
-      view.setInt16(at, Math.max(-1, Math.min(1, s)) * 32767, true);
+      bytes.setInt16(at, Math.max(-1, Math.min(1, s)) * 32767, true);
       at += 2;
     }
-  return new Blob([view], { type: "audio/wav" });
+  return bytes.buffer as ArrayBuffer;
 }
 
-async function read(frames: Float32Array[]): Promise<string> {
-  const form = new FormData();
-  form.append("file", wav(frames), "speech.wav");
-  const reply = await fetch("/api/workspace/transcribe", { method: "POST", body: form });
+type Read = {
+  text: string;
+  /** If the user's voice is known: whether it was heard. */
+  mine?: boolean;
+  /** The user has stopped, and somebody else goes on talking. */
+  over?: boolean;
+};
+
+/** Sends the next bit of a sentence and gives what it says so far. */
+async function read(id: string, frames: Float32Array[], end: boolean): Promise<Read> {
+  const reply = await fetch(`/api/workspace/hear/${id}?end=${end}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: packed(frames),
+  });
   const body = await reply.json();
   if (!reply.ok) throw new Error(body.detail);
   // A sound it cannot make out sends the recogniser round in circles.
   const text = String(body.text ?? "").replace(/(\b[\w' ]{2,40}?\b[,. ]+)\1{2,}/gi, "$1").trim();
-  return /[\p{L}\p{N}]/u.test(text) ? text : "";
+  return { ...body, text: /[\p{L}\p{N}]/u.test(text) ? text : "" };
+}
+
+type Microphone = { mute(): void; close(): void };
+
+/** The microphone, frame by frame. */
+async function openMicrophone(onFrame: (frame: Float32Array) => void): Promise<Microphone> {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+  const context = new AudioContext({ sampleRate: RATE });
+  const mute = () => stream.getTracks().forEach((t) => t.stop());
+  const close = () => {
+    mute();
+    void context.close();
+  };
+  try {
+    const url = URL.createObjectURL(new Blob([TAP], { type: "text/javascript" }));
+    await context.audioWorklet.addModule(url);
+    URL.revokeObjectURL(url);
+    const tap = new AudioWorkletNode(context, "tap", { channelCount: 1, channelCountMode: "explicit" });
+    tap.port.onmessage = (e) => onFrame(e.data);
+    context.createMediaStreamSource(stream).connect(tap);
+    await context.resume();
+  } catch (error) {
+    close();
+    throw error;
+  }
+  return { mute, close };
+}
+
+/** Records for so many seconds; nothing if it is stopped before. */
+export async function record(seconds: number, onLeft: (seconds: number) => void, stop: AbortSignal): Promise<ArrayBuffer | undefined> {
+  const frames: Float32Array[] = [];
+  let left = seconds;
+  let done = () => {};
+  const finished = new Promise<void>((resolve) => (done = resolve));
+  stop.addEventListener("abort", () => done());
+  const opened = await openMicrophone((frame) => {
+    if (left <= 0) return;
+    frames.push(frame);
+    const now = Math.max(0, Math.ceil(seconds - (frames.length * FRAME_MS) / 1000));
+    if (now === left) return;
+    left = now;
+    if (left) onLeft(left);
+    else done();
+  });
+  if (!stop.aborted) await finished;
+  opened.close();
+  return stop.aborted ? undefined : packed(frames);
 }
 
 export type Ears = {
@@ -76,6 +127,8 @@ type Hearing = {
   pauseMs: number;
   /** Someone began to speak; the words follow. */
   onStart?(): void;
+  /** Somebody else spoke, and it was left out. */
+  onOther?(): void;
   /** The sentence so far, while it is being spoken. */
   onLive(text: string): void;
   onSentence(text: string): void;
@@ -90,16 +143,12 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
   inUse?.taken();
   inUse?.close();
 
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-  });
-  const context = new AudioContext({ sampleRate: RATE });
+  let opened: Microphone | undefined;
   let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
-    stream.getTracks().forEach((t) => t.stop());
-    void context.close();
+    opened?.close();
     microphone.level = 0;
     if (inUse === me) inUse = undefined;
   };
@@ -112,28 +161,39 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
   let quiet = 0;
   let floor = 0.004;
   let total = 0;
-  let reading = false;
-  let readTo = 0;
-  /** The newest reading of this sentence and how many frames it covers. */
-  let newest: { text: string; frames: number } | undefined;
+  /** Only the user's voice counts. Whether it is mine is known a little later. */
+  let filtered = await fetch("/api/workspace/my-voice")
+    .then((reply) => reply.json())
+    .then((voice) => voice.learned === true)
+    .catch(() => false);
+  let spoke = false;
+  /** The sentence being spoken, for the recogniser, and how much of it was sent. */
+  let id = "";
+  let sent = 0;
+  let sending: Promise<unknown> | undefined;
   let waiting = 0;
   let order: Promise<void> = Promise.resolve();
 
   const end = () => {
     const said = sentence!;
     const average = total / said.length;
-    // Only silence came after the newest reading, so it is already complete.
-    const known = newest && quiet >= said.length - newest.frames + 4 ? newest.text : undefined;
-    newest = undefined;
+    const [name, from, before] = [id, sent, sending];
     sentence = undefined;
-    lead = [];
-    loud = quiet = total = readTo = 0;
+    // While others talk the next word may follow at once.
+    lead = filtered ? said.slice(-LEAD_FRAMES) : [];
+    loud = quiet = total = sent = 0;
+    sending = undefined;
     waiting++;
     order = order
-      .then(() => known ?? read(said))
+      .then(() => before)
+      .then(() => read(name, said.slice(from), true))
       .then(
-        (text) => {
+        ({ text, mine }) => {
           waiting--;
+          if (mine === false) {
+            if (!closed) hearing.onOther?.();
+            return;
+          }
           // Steady noise, not speech: from now on count it as silence.
           if (!text) floor = Math.max(floor, Math.min(average, 0.05));
           if (!closed) hearing.onSentence(text);
@@ -146,19 +206,27 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
   };
 
   const live = () => {
-    // Less than a second gives wild guesses.
-    if (reading || !sentence || waiting || sentence.length < 28 || sentence.length - readTo < 10) return;
+    // One bit at a time, in order. What was said meanwhile goes with the next.
+    if (sending || !sentence || sentence.length - sent < BIT_FRAMES) return;
     const now = sentence;
-    reading = true;
-    readTo = now.length;
-    const frames = now.length;
-    read(now.slice())
-      .then((text) => {
-        if (sentence === now) newest = { text, frames };
-        if (text && !closed && sentence === now) hearing.onLive(text);
+    const from = sent;
+    sent = now.length;
+    const mine: Promise<unknown> = read(id, now.slice(from), false)
+      .then(({ text, mine: own, over }) => {
+        if (closed || sentence !== now) return;
+        filtered = own !== undefined;
+        if (own && !spoke) {
+          spoke = true;
+          hearing.onStart?.();
+        }
+        if (text) hearing.onLive(text);
+        if (own ? over : filtered && now.length * FRAME_MS > OTHERS_MS) end();
       })
       .catch(() => {})
-      .finally(() => (reading = false));
+      .finally(() => {
+        if (sending === mine) sending = undefined;
+      });
+    sending = mine;
   };
 
   const hear = (frame: Float32Array) => {
@@ -173,8 +241,10 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
       loud = isLoud ? loud + 1 : 0;
       if (loud < ONSET_FRAMES) return;
       sentence = lead;
+      id = crypto.randomUUID();
       lead = [];
-      hearing.onStart?.();
+      spoke = false;
+      if (!filtered) hearing.onStart?.();
       return;
     }
     sentence.push(frame);
@@ -187,13 +257,9 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
   };
 
   try {
-    const url = URL.createObjectURL(new Blob([TAP], { type: "text/javascript" }));
-    await context.audioWorklet.addModule(url);
-    URL.revokeObjectURL(url);
-    const tap = new AudioWorkletNode(context, "tap", { channelCount: 1, channelCountMode: "explicit" });
-    tap.port.onmessage = (e) => hear(e.data);
-    context.createMediaStreamSource(stream).connect(tap);
-    await context.resume();
+    opened = await openMicrophone(hear);
+    // Closed while it was opening.
+    if (closed) opened.close();
   } catch (error) {
     close();
     throw error;
@@ -203,7 +269,7 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
     close,
     async finish() {
       // Stop recording first; the words still being read are waited for.
-      stream.getTracks().forEach((t) => t.stop());
+      opened?.mute();
       if (sentence) end();
       await order;
       close();

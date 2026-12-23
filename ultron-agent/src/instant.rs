@@ -13,8 +13,38 @@ pub enum Intent {
     Search { youtube: bool, query: String },
     /// A line for the pilot, and what to say when it is done.
     Act { line: String, said: String },
-    /// minimize, maximize, restore or close, and which window.
+    /// minimize, maximize, restore or close, and which window. Without a name
+    /// it is the one in front.
     Window { what: &'static str, app: String },
+    /// Click something by what it is called, or without a name where the mouse is.
+    Click { how: Click, what: String },
+    /// Rest the mouse on something.
+    Hover(String),
+    /// Move the mouse by so many pixels.
+    Nudge(i32, i32),
+    /// Move the mouse to a part of the screen, in thirds: 0, 1 or 2.
+    Spot(i32, i32),
+    /// What to type into the calculator, such as "+79=".
+    Sum(String),
+    /// Tell the time, or the date.
+    Clock { date: bool },
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Click {
+    Left,
+    Right,
+    Double,
+}
+
+impl Click {
+    fn of(word: &str) -> Self {
+        match word.to_lowercase() {
+            w if w.starts_with("right") => Self::Right,
+            w if w.starts_with("double") => Self::Double,
+            _ => Self::Left,
+        }
+    }
 }
 
 fn re(text: &str) -> Regex {
@@ -22,7 +52,7 @@ fn re(text: &str) -> Regex {
 }
 
 static POLITE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"^(?:(?:ok(?:ay)?|hey|hi|hello|please|now|just|so|ultron|can you|could you|will you|would you|i want you to|i want to)[\s,.!]+)+")
+    re(r"^(?:(?:ok(?:ay)?|hey|hi|hello|please|now|just|so|and also|also|and|ultron|can you|could you|will you|would you|i want you to|i want to)[\s,.!]+)+")
 });
 static AFTER: LazyLock<Regex> = LazyLock::new(|| re(r"(?:[\s,]+(?:please|for me|right now|now|quickly|ultron))+$"));
 static TASK: LazyLock<Regex> = LazyLock::new(|| {
@@ -52,16 +82,320 @@ static SCROLL: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PRESS: LazyLock<Regex> = LazyLock::new(|| re(r"^press\s+(?:the\s+)?([\w+ ]{1,30}?)(?:\s+keys?)?$"));
 static TYPE: LazyLock<Regex> = LazyLock::new(|| re("^type\\s+[\"\u{201c}'](.+)[\"\u{201d}']$"));
+/// Every window of an app, not only the one in front.
+static CLOSE_ALL: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(?:(?:completely|fully|totally|entirely)\s+(?:close|quit|exit)\s+(?P<a>.+)",
+        r"|(?:close|quit|exit)\s+(?P<b>.+?)\s+(?:completely|fully|totally|entirely)",
+        r"|(?:close|quit|exit)\s+all\s+(?:the\s+|my\s+)?(?P<c>.+?)(?:\s+windows)?)$"
+    ))
+});
 static WINDOW: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^(minimi[sz]e|maximi[sz]e|restore|close|quit|exit)\s+(?:the\s+|my\s+)?(.+?)(?:\s+(?:app|window|application))?$")
 });
+
+const CLICKS: &str = r"double[\s-]*click|right[\s-]*click|left[\s-]*click|click|tap";
+static CLICK: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(r"^(?P<how>{CLICKS}|press|push|hit)(?:\s+(?:on|at))?(?:\s+(?:the|my|this|that))?\s+(?P<what>.+)$"))
+});
+static CLICK_HINDI: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(r"^(?P<what>.+?)(?:\s+(?:pe|par|per|ko))?\s+(?:(?P<how>{CLICKS}|press)\s+(?:karo|karna|kar\s*do|kar\s*de|kijiye)|daba\s*o|daba\s*do)$"))
+});
+static CLICK_HERE: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(r"^(?:(?:yahan|yaha|idhar)(?:\s+(?:pe|par))?\s+)?(?P<how>{CLICKS})(?:\s+(?:here|now|karo|kar\s*do))*$"))
+});
+const MOUSE: &str = r"(?:the\s+|my\s+)?(?:mouse|cursor|pointer)";
+static HOVER: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(r"^(?:(?:move|take|bring|put)\s+{MOUSE}\s+(?:to|on|over|onto|at)|hover\s+(?:over|on)|{MOUSE}\s+ko\s+(?P<h>.+?)\s+(?:pe|par|per)\s+(?:le\s*jao|le\s*ja|rakho|lao))(?:\s+(?:the|my))?(?:\s+(?P<e>.+))?$"))
+});
+static NUDGE: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(r"^move\s+(?:{MOUSE}\s+)?(?:a\s+(?P<bit>(?:little\s+)?bit|little)\s+)?(?:to\s+the\s+)?(?P<way>up|down|left|right)(?:\s+(?:by\s+)?(?:(?P<n>\d{{1,4}})(?:\s*(?:pixels?|px))?|a\s+(?P<bit2>(?:little\s+)?bit|little|lot)))?$"))
+});
+static SPOT: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^(?:(?P<down>top|upper|middle|bottom|lower)?[\s-]*(?P<across>left|right|cent(?:er|re)|middle)?)(?:\s+(?:corner|side|edge))?(?:\s+of\s+(?:the\s+|my\s+)?screen)?$")
+});
+/// More than one thing to do, or something that has to be worked out.
+static SEVERAL: LazyLock<Regex> = LazyLock::new(|| re(r"\b(?:and|then|after|before|until|which|if|aur|phir)\b|[,;:]|[.!?]\s"));
+
+/// The part of the screen meant, in thirds.
+fn spot(text: &str) -> Option<(i32, i32)> {
+    let m = SPOT.captures(text).filter(|m| m.name("down").or(m.name("across")).is_some())?;
+    let part = |name: &str| m.name(name).map(|p| p.as_str().to_lowercase());
+    let down = match part("down").as_deref() {
+        Some("top" | "upper") => 0,
+        Some("bottom" | "lower") => 2,
+        _ => 1,
+    };
+    let across = match part("across").as_deref() {
+        Some("left") => 0,
+        Some("right") => 2,
+        _ => 1,
+    };
+    Some((across, down))
+}
+
+/// Requests for the mouse itself.
+fn mouse(text: &str) -> Option<Intent> {
+    let named = |what: &str| {
+        let what = what.trim().trim_matches(['"', '\'']).trim();
+        let fits = !what.is_empty() && what.split_whitespace().count() <= 8 && !SEVERAL.is_match(what);
+        (fits && !["it", "this", "that", "them", "something", "here", "there", "again"].contains(&what.to_lowercase().as_str())).then(|| what.to_string())
+    };
+    if let Some(m) = CLICK_HERE.captures(text) {
+        return Some(Intent::Click { how: Click::of(&m["how"]), what: String::new() });
+    }
+    if let Some(m) = NUDGE.captures(text) {
+        let far = match (m.name("n"), m.name("bit").or(m.name("bit2"))) {
+            (Some(n), _) => n.as_str().parse().ok()?,
+            (_, Some(much)) if much.as_str().eq_ignore_ascii_case("lot") => 400,
+            (_, Some(_)) => 40,
+            _ => 120,
+        };
+        return Some(match m["way"].to_lowercase().as_str() {
+            "up" => Intent::Nudge(0, -far),
+            "down" => Intent::Nudge(0, far),
+            "left" => Intent::Nudge(-far, 0),
+            _ => Intent::Nudge(far, 0),
+        });
+    }
+    if let Some(m) = HOVER.captures(text) {
+        let what = m.name("e").or(m.name("h"))?.as_str();
+        return spot(what).map(|(x, y)| Intent::Spot(x, y)).or_else(|| named(what).map(Intent::Hover));
+    }
+    if let Some(m) = CLICK.captures(text).or_else(|| CLICK_HINDI.captures(text)) {
+        return Some(Intent::Click { how: Click::of(m.name("how").map_or("", |h| h.as_str())), what: named(&m["what"])? });
+    }
+    None
+}
+
+/// The window in front, whatever it is called.
+static THIS_WINDOW: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(?:(?P<a>minimi[sz]e|maximi[sz]e)|(?P<b>minimi[sz]e|maximi[sz]e|restore|close|quit|exit)\s+(?:it|this|that|(?:the|this|that)\s+(?:window|app|application|one)|window)",
+        r"|(?P<full>(?:make\s+(?:it|this)\s+)?(?:full[\s-]*screen|bigger|big|large))",
+        r"|(?:isko|ise|isse|usko|ye|yeh|window|window\s+ko)\s+(?P<c>bada|maximi[sz]e|minimi[sz]e|chhota|chota|band|close)\s*(?:karo|kar\s*do|kardo))$"
+    ))
+});
+static CLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(?:(?:what(?:'s|\s+is)?|tell\s+me)\s+)?(?:the\s+)?(?:current\s+)?time(?:\s+is\s+it)?(?:\s+(?:now|kya\s+(?:hua|ho\s+raha)(?:\s+hai)?))?$",
+        r"|^(?:abhi\s+)?kitne\s+baje(?:\s+(?:hai|hain))?$",
+        r"|^(?P<date>(?:what(?:'s|\s+is)?\s+)?(?:the\s+|today's\s+)?date(?:\s+(?:is\s+it\s+)?today)?|what\s+day\s+is\s+(?:it|today)(?:\s+today)?|aaj\s+(?:kya\s+)?(?:date|tareekh|din)(?:\s+kya)?(?:\s+hai)?)$"
+    ))
+});
+static TASKBAR: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^(?:click|tap)\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+icon)?\s+(?:on|in|from)\s+(?:the\s+)?task\s*bar$"));
+/// The end of a sentence with more after it.
+static NEXT_SENTENCE: LazyLock<Regex> = LazyLock::new(|| re(r"[.!?]+\s+\S"));
+static BETWEEN: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"[.!?]+\s+|\s*,?\s+(?:and\s+then|after\s+that|aur\s+phir|then|phir|and|aur)\s+|\s*,\s*")
+});
+
+/// A request of one or more plain steps, or None if any of it needs a model.
+pub fn read_all(text: &str) -> Option<Vec<Intent>> {
+    if let Some(one) = read(text) {
+        return Some(vec![one]);
+    }
+    if text.len() > 300 || text.contains('\n') {
+        return None;
+    }
+    // Where each part begins and the one before it ends.
+    let mut cuts = vec![(0, 0)];
+    cuts.extend(BETWEEN.find_iter(text).map(|m| (m.start(), m.end())));
+    cuts.push((text.len(), text.len()));
+    let parts = cuts.len() - 1;
+    let (mut steps, mut at) = (Vec::new(), 0);
+    while at < parts {
+        // The longest that makes sense: "add 20 and 30" is one step.
+        let whole = text[cuts[at].1..cuts[parts].0].trim();
+        if whole.is_empty() {
+            break;
+        }
+        if text[cuts[at].1..cuts[at + 1].0.max(cuts[at].1)].trim().is_empty() {
+            at += 1;
+            continue;
+        }
+        let (to, step) = (at + 1..=parts).rev().find_map(|to| read(&text[cuts[at].1..cuts[to].0]).map(|step| (to, step)))?;
+        // "Minimize Brave, minimize it" is one wish, said twice.
+        let again = matches!((steps.last(), &step), (Some(Intent::Window { what: before, .. }), Intent::Window { what, app }) if before == what && app.is_empty());
+        if !again {
+            steps.push(step);
+        }
+        at = to;
+    }
+    (!steps.is_empty() && steps.len() <= 10).then_some(steps)
+}
+
+/// A calculation said aloud, as the keys of a calculator: "no, plus seventy
+/// nine" is "+79=". None if there is any other word in it.
+fn sum(text: &str) -> Option<String> {
+    static LEAD: LazyLock<Regex> = LazyLock::new(|| {
+        re(r"^(?:(?:no|now|and|then|do|please|calculate|compute|solve|type|enter|write|put|what\s+is|what's|how\s+much\s+is|some|the|an?|additions?|calculations?|of|like|number)\s+|(?P<add>add|sum)\s+)+")
+    });
+    let lower = text.to_lowercase().replace(['"', '\u{201c}', '\u{201d}', '?', '!'], " ").replace("no,", "no ");
+    let lower = lower.trim().trim_end_matches('.').to_string();
+    let adds = LEAD.captures(&lower).is_some_and(|m| m.name("add").is_some()) || lower.contains("addition");
+    // The dash in "twenty-one" is no minus.
+    static DASH: LazyLock<Regex> = LazyLock::new(|| re(r"([a-z])-([a-z])"));
+    let rest = DASH.replace_all(&LEAD.replace(&lower, ""), "$1 $2").into_owned();
+    let mut spaced = String::new();
+    for c in rest.chars() {
+        match c {
+            '+' | '*' | '/' | '=' | '%' | '\u{d7}' | '\u{f7}' | '-' | '\u{2212}' => spaced.push_str(&format!(" {c} ")),
+            _ => spaced.push(c),
+        }
+    }
+    let spaced = spaced.replace("multiplied by", "times").replace("divided by", "/").replace("divide by", "/").replace("equal to", "equals").replace("is equals", "equals");
+    // "1,000" is one number, "20, 30" are two.
+    let words: Vec<String> = spaced
+        .split_whitespace()
+        .flat_map(|w| {
+            let listed = w.ends_with(',');
+            let bare = w.trim_end_matches(',').replace(',', "");
+            if listed { vec![bare, ",".into()] } else { vec![bare] }
+        })
+        .collect();
+    let small = |w: &str| {
+        const UNITS: [&str; 20] = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+            "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
+        UNITS.iter().position(|u| *u == w).map(|n| n as u64)
+    };
+    let tens = |w: &str| ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"].iter().position(|t| *t == w).map(|n| (n as u64 + 2) * 10);
+    let big = |w: &str| Some(match w { "thousand" => 1_000, "lakh" | "lac" => 100_000, "million" => 1_000_000, "crore" => 10_000_000, _ => return None });
+
+    let mut keys = String::new();
+    // The number being said: what is finished, the part being added to, and
+    // the size of its last word, as "twenty one" is a number and "one twenty" two.
+    let mut number: Option<(u64, u64, u64)> = None;
+    let (mut digits, mut operators) = (false, 0);
+    let mut all = words.iter().peekable();
+    while let Some(word) = all.next() {
+        let word = word.as_str();
+        if let Some(n) = small(word) {
+            if digits { return None }
+            number = Some(match number {
+                None => (0, n, if n < 10 { 1 } else { 10 }),
+                Some((done, part, last)) if last > 10 || (last == 10 && n < 10 && part % 10 == 0 && part % 100 >= 20) => (done, part + n, 1),
+                _ => return None,
+            });
+            continue;
+        }
+        if let Some(n) = tens(word) {
+            if digits { return None }
+            number = Some(match number {
+                None => (0, n, 10),
+                Some((done, part, last)) if last > 10 => (done, part + n, 10),
+                _ => return None,
+            });
+            continue;
+        }
+        if word == "hundred" {
+            let (done, part, _) = number.unwrap_or((0, 1, 1));
+            number = Some((done, part.max(1) * 100, 100));
+            continue;
+        }
+        if let Some(size) = big(word) {
+            let (done, part, _) = number.unwrap_or((0, 1, 1));
+            number = Some((done + part.max(1) * size, 0, size));
+            continue;
+        }
+        if word == "and" && number.is_some_and(|(_, _, last)| last >= 100) && all.peek().is_some_and(|w| small(w.as_str()).is_some() || tens(w.as_str()).is_some()) {
+            continue;
+        }
+        if let Some((done, part, _)) = number.take() {
+            keys += &(done + part).to_string();
+            digits = true;
+        }
+        let operator = match word {
+            "plus" | "+" | "jama" => "+",
+            "and" | "," if adds => "+",
+            "minus" | "-" | "\u{2212}" | "ghata" => "-",
+            "times" | "into" | "x" | "*" | "\u{d7}" | "guna" => "*",
+            "/" | "\u{f7}" | "over" => "/",
+            "%" | "percent" => "%",
+            "equals" | "equal" | "=" => "=",
+            "point" => ".",
+            _ if !digits && word.starts_with(|c: char| c.is_ascii_digit()) && word.chars().all(|c| c.is_ascii_digit() || c == '.') => {
+                keys += word;
+                digits = true;
+                continue;
+            }
+            _ => return None,
+        };
+        if !matches!(operator, "." | "=") {
+            // "plus and" is one plus.
+            if keys.ends_with(['+', '-', '*', '/']) { return None }
+            operators += 1;
+        }
+        keys += operator;
+        digits = false;
+    }
+    if let Some((done, part, _)) = number {
+        keys += &(done + part).to_string();
+    }
+    if operators > 0 && keys.ends_with(|c: char| c.is_ascii_digit() || c == '%') {
+        keys.push('=');
+    }
+    (!keys.is_empty() && keys.len() <= 60).then_some(keys)
+}
+
+/// What is said of an app: "open", its name, and what is around them.
+static OF_AN_APP: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^(?P<before>.*?\b(?:open|launch|start|close|maximi[sz]e|minimi[sz]e|switch\s+to)\s+(?:up\s+)?(?:the\s+|my\s+)?)(?P<name>[^.,!?]+?)(?P<after>[.!?\s]*)$")
+});
+
+#[derive(Debug, PartialEq)]
+pub enum Heard {
+    /// Nothing about an app, or one that is known.
+    Fine,
+    /// An app's name was misheard; this is the text as it was meant.
+    Mended(String),
+    /// Something to open that nobody knows.
+    Unsure,
+}
+
+/// Puts right the names of apps in what was heard. `known` tells whether there
+/// is something of a name, `alike` gives the one that sounds like it.
+pub fn mend(text: &str, known: &dyn Fn(&str) -> bool, alike: &dyn Fn(&str) -> Option<String>) -> Heard {
+    let (mut out, mut mended, mut unsure, mut from) = (String::new(), false, false, 0);
+    let ends: Vec<(usize, usize)> = BETWEEN.find_iter(text).map(|m| (m.start(), m.end())).chain([(text.len(), text.len())]).collect();
+    for (to, next) in ends {
+        let part = &text[from..to];
+        let name = OF_AN_APP.captures(part).filter(|m| {
+            let name = m["name"].to_lowercase();
+            name.split_whitespace().count() <= 4 && !TASK.is_match(&name) && !VAGUE.contains(&name.as_str()) && !known(&EXTRA.replace(&name, ""))
+        });
+        match name {
+            Some(m) => match alike(&m["name"]) {
+                Some(meant) => {
+                    out += &format!("{}{meant}{}", &m["before"], &m["after"]);
+                    mended = true;
+                }
+                None => {
+                    out += part;
+                    unsure = true;
+                }
+            },
+            None => out += part,
+        }
+        out += &text[to..next];
+        from = next;
+    }
+    match (mended, unsure) {
+        (true, _) => Heard::Mended(out),
+        (_, true) => Heard::Unsure,
+        _ => Heard::Fine,
+    }
+}
 
 /// Exact phrases for one shortcut each.
 static SHORTCUTS: LazyLock<Vec<(Regex, &str, &str)>> = LazyLock::new(|| {
     [
         (r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?next\s+tab$", "ctrl+tab", "Next tab."),
         (r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?prev(?:ious)?\s+tab$", "ctrl+shift+tab", "Previous tab."),
-        (r"^(?:open\s+)?(?:a\s+)?new\s+tab$", "ctrl+t", "New tab."),
+        (r"^(?:open\s+)?(?:a\s+)?(?:new|another)\s+tab(?:\s+(?:kholo|open\s+karo))?$", "ctrl+t", "New tab."),
+        (r"^close\s+(?:the\s+|this\s+|current\s+)*tab$|^(?:ye\s+|yeh\s+|is\s+)?tab\s+(?:ko\s+)?(?:band|close)\s+(?:karo|kar\s*do)$", "ctrl+w", "Closed the tab."),
+        (r"^(?:reopen|open)\s+(?:the\s+)?(?:last\s+|closed\s+)+tab(?:\s+again)?$", "ctrl+shift+t", "Opened it again."),
         (r"^zoom\s+in$", "ctrl+plus", "Zoomed in."),
         (r"^zoom\s+out$", "ctrl+minus", "Zoomed out."),
         (r"^(?:reload|refresh)(?:\s+(?:the|this)\s+page)?$", "f5", "Reloaded."),
@@ -74,6 +408,7 @@ static SHORTCUTS: LazyLock<Vec<(Regex, &str, &str)>> = LazyLock::new(|| {
         (r"^(?:pause|(?:pause|resume|play|stop)\s+(?:the\s+)?(?:music|song|video))$", "playpause", "Done."),
         (r"^(?:(?:next|skip)\s+(?:the\s+)?(?:song|track)|skip\s+this(?:\s+song)?)$", "nexttrack", "Next track."),
         (r"^previous\s+(?:song|track)$", "prevtrack", "Previous track."),
+        (r"^(?:(?:click|press|tap|hit)\s+(?:on\s+)?(?:the\s+)?(?:windows?|start|win)(?:\s+(?:button|key|icon|menu))?|open\s+(?:the\s+)?start(?:\s+menu)?)$", "win", "Pressed the Windows button."),
         (r"^show\s+(?:me\s+)?(?:the\s+)?desktop$", "win+d", "Here is the desktop."),
     ]
     .into_iter()
@@ -96,6 +431,25 @@ pub fn read(text: &str) -> Option<Intent> {
     let text = text.trim();
     let act = |line: String, said: String| Some(Intent::Act { line, said });
 
+    if let Some(m) = CLOCK.captures(text) {
+        return Some(Intent::Clock { date: m.name("date").is_some() });
+    }
+    if let Some(m) = THIS_WINDOW.captures(text) {
+        let word = m.name("a").or(m.name("b")).or(m.name("c")).map_or("max".into(), |w| w.as_str().to_lowercase());
+        let what = match &word[..3] {
+            "min" | "chh" | "cho" => "minimize",
+            "max" | "bad" => "maximize",
+            "res" => "restore",
+            _ => "close",
+        };
+        return Some(Intent::Window { what, app: String::new() });
+    }
+    if NEXT_SENTENCE.is_match(text) && !TYPE.is_match(text) {
+        return None;
+    }
+    if let Some(m) = TASKBAR.captures(text) {
+        return Some(Intent::Open(m[1].to_string()));
+    }
     if let Some((_, keys, said)) = SHORTCUTS.iter().find(|(phrase, ..)| phrase.is_match(text)) {
         return act(format!("press {keys}"), said.to_string());
     }
@@ -122,8 +476,16 @@ pub fn read(text: &str) -> Option<Intent> {
     }
     if let Some(m) = PRESS.captures(text) {
         let keys = m[1].replace(" plus ", "+").replace(' ', "+");
-        crate::winctl::parse_keys(&keys).ok()?;
-        return act(format!("press {keys}"), format!("Pressed {keys}."));
+        // The plus key types "=" without shift; on a calculator it is a button.
+        if crate::winctl::parse_keys(&keys).is_ok() && !["plus", "minus"].contains(&keys.to_lowercase().as_str()) {
+            return act(format!("press {keys}"), format!("Pressed {keys}."));
+        }
+    }
+    if let Some(intent) = mouse(text) {
+        return Some(intent);
+    }
+    if let Some(keys) = sum(text) {
+        return Some(Intent::Sum(keys));
     }
     let plain = |name: &str| {
         let name = ARTICLE.replace(name, "");
@@ -131,6 +493,9 @@ pub fn read(text: &str) -> Option<Intent> {
         let fits = !name.is_empty() && name.split(' ').count() <= 4 && !TASK.is_match(&name);
         (fits && !VAGUE.contains(&name.to_lowercase().as_str())).then_some(name)
     };
+    if let Some(m) = CLOSE_ALL.captures(text) {
+        return Some(Intent::Window { what: "close all", app: plain(m.name("a").or(m.name("b")).or(m.name("c"))?.as_str())? });
+    }
     if let Some(m) = WINDOW.captures(text) {
         let what = match &m[1].to_lowercase()[..3] {
             "min" => "minimize",
@@ -175,6 +540,90 @@ mod tests {
         assert!(matches!(read("press ctrl s"), Some(Intent::Act { line, .. }) if line == "press ctrl+s"));
         assert_eq!(read("calculator band karo"), Some(Intent::Window { what: "close", app: "calculator".into() }));
         assert_eq!(read("close notepad"), Some(Intent::Window { what: "close", app: "notepad".into() }));
+    }
+
+    #[test]
+    fn reads_what_the_mouse_should_do() {
+        let click = |how, what: &str| Some(Intent::Click { how, what: what.into() });
+        for (said, how, what) in [
+            ("click on Save", Click::Left, "Save"), ("Click the Save as button.", Click::Left, "Save as button"),
+            ("okay, click on the settings icon please", Click::Left, "settings icon"), ("press the plus button", Click::Left, "plus button"),
+            ("double click on Recycle Bin", Click::Double, "Recycle Bin"), ("right-click the desktop icon", Click::Right, "desktop icon"),
+            ("Save pe click karo", Click::Left, "Save"), ("settings par click kar do", Click::Left, "settings"),
+            ("play button dabao", Click::Left, "play button"), ("File pe right click karo", Click::Right, "File"),
+            ("click", Click::Left, ""), ("right click here", Click::Right, ""), ("click karo", Click::Left, ""), ("tap Sign in", Click::Left, "Sign in"),
+        ] {
+            assert_eq!(read(said), click(how, what), "{said}");
+        }
+        assert_eq!(read("move the mouse to the Save button"), Some(Intent::Hover("Save button".into())));
+        assert_eq!(read("mouse ko settings pe le jao"), Some(Intent::Hover("settings".into())));
+        assert_eq!(read("move the mouse to the top right corner"), Some(Intent::Spot(2, 0)));
+        assert_eq!(read("move the cursor to the center of the screen"), Some(Intent::Spot(1, 1)));
+        assert_eq!(read("move the mouse left"), Some(Intent::Nudge(-120, 0)));
+        assert_eq!(read("move the mouse down by 50 pixels"), Some(Intent::Nudge(0, 50)));
+        assert_eq!(read("close this window"), Some(Intent::Window { what: "close", app: String::new() }));
+        assert!(matches!(read("Close the tab"), Some(Intent::Act { line, .. }) if line == "press ctrl+w"));
+        assert!(matches!(read("Ok, open another tab."), Some(Intent::Act { line, .. }) if line == "press ctrl+t"));
+        assert!(matches!(read("press enter"), Some(Intent::Act { .. })));
+        for said in ["click on Save and then close it", "click it", "click on that", "move the file to downloads", "press release for our launch and a summary",
+            "move the meeting to the top of my list", "Open Notepad. Write a poem about rain."] {
+            assert_eq!(read(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn reads_what_people_really_said() {
+        let window = |what, app: &str| Intent::Window { what, app: app.into() };
+        for said in ["Maximize it.", "maximize", "Maximize this window", "make it full screen", "isko bada karo"] {
+            assert_eq!(read(said), Some(window("maximize", "")), "{said}");
+        }
+        assert_eq!(read("Completely close Notepad."), Some(window("close all", "Notepad")));
+        assert_eq!(read("close all chrome windows"), Some(window("close all", "chrome")));
+        assert_eq!(read("And also minimize my teams."), Some(window("minimize", "teams")));
+        assert_eq!(read_all("Ok, minimize my notepad, minimize it."), Some(vec![window("minimize", "notepad")]));
+        assert_eq!(read("close it"), Some(window("close", "")));
+        assert_eq!(read("minimize that"), Some(window("minimize", "")));
+        assert!(matches!(read("Ok, click Windows button."), Some(Intent::Act { line, .. }) if line == "press win"));
+        assert_eq!(read("Okay, what's the time?"), Some(Intent::Clock { date: false }));
+        assert_eq!(read("kitne baje hain"), Some(Intent::Clock { date: false }));
+        assert_eq!(read("what is the date today"), Some(Intent::Clock { date: true }));
+        assert_eq!(read("click on Teams in the taskbar"), Some(Intent::Open("Teams".into())));
+
+        let open = |app: &str| Intent::Open(app.into());
+        let nine = || Intent::Click { how: Click::Left, what: "9".into() };
+        assert_eq!(read_all("Open carefully then open Gallegulator."), Some(vec![open("carefully"), open("Gallegulator")]));
+        assert_eq!(read_all("Now close get greater. Close calculator"), Some(vec![window("close", "get greater"), window("close", "calculator")]));
+        assert_eq!(read_all("Click \"9\". Click 9."), Some(vec![nine(), nine()]));
+        assert_eq!(read_all("open calculator, maximize it and add 20 and 30"),
+            Some(vec![open("calculator"), window("maximize", ""), Intent::Sum("20+30=".into())]));
+        assert_eq!(read_all("open notepad and write a poem"), None);
+        assert_eq!(read_all("Open chrome and search for cats and dogs"), Some(vec![Intent::Search { youtube: false, query: "cats and dogs".into() }]));
+    }
+
+    #[test]
+    fn reads_calculations() {
+        for (said, keys) in [
+            ("Now twenty one.", "21"), ("No plus seventy nine.", "+79="), ("55 plus 23 plus 99", "55+23+99="), ("20+ 40+ 9999", "20+40+9999="),
+            ("one hundred and five times two", "105*2="), ("two thousand twenty six minus 26", "2026-26="), ("add 20 and 30", "20+30="),
+            ("1,000 divided by eight", "1000/8="), ("do additions like 20, 40 plus 7", "20+40+7="), ("three point five into 2", "3.5*2="), ("equals", "="),
+            ("five lakh plus one", "500000+1="), ("what is 9 plus 99?", "9+99="), ("twenty-one plus one", "21+1="),
+        ] {
+            assert_eq!(sum(said), Some(keys.to_string()), "{said}");
+        }
+        for said in ["twenty people", "one twenty", "plus plus", "what is love", "now", "5 6"] {
+            assert_eq!(sum(said), None, "{said}");
+        }
+    }
+
+    #[test]
+    fn puts_misheard_apps_right() {
+        let known = |name: &str| ["notepad", "calculator"].contains(&name.to_lowercase().as_str());
+        let alike = |name: &str| name.to_lowercase().starts_with('g').then(|| "Calculator".to_string());
+        assert_eq!(mend("Open gel glitter.", &known, &alike), Heard::Mended("Open Calculator.".into()));
+        assert_eq!(mend("Okay, open Notepad then open Gallegulator.", &known, &alike), Heard::Mended("Okay, open Notepad then open Calculator.".into()));
+        assert_eq!(mend("Open Notepad.", &known, &alike), Heard::Fine);
+        assert_eq!(mend("Open carefully.", &known, &alike), Heard::Unsure);
+        assert_eq!(mend("What is the weather?", &known, &alike), Heard::Fine);
     }
 
     #[test]

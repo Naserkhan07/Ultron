@@ -32,11 +32,6 @@ pub fn is_browser_tool(name: &str) -> bool {
     matches!(name, NAME | AXTREE | EXTRACT)
 }
 
-/// Actions on a control, whose name decides whether the user is asked.
-pub fn changes_page(tool: &str, args: &Value) -> bool {
-    tool == NAME && matches!(args["action"].as_str(), Some("click" | "type"))
-}
-
 /// Whether this presses Enter, and in which element if it names one.
 pub fn presses_enter(tool: &str, args: &Value) -> Option<Option<i64>> {
     let enter = match args["action"].as_str() {
@@ -162,28 +157,6 @@ impl Browser {
         let found = found.await.unwrap_or_else(|_| json!({"field": "", "buttons": "send"}));
         let text = |key: &str| found[key].as_str().unwrap_or_default().to_string();
         (text("field"), text("buttons"))
-    }
-
-    /// One line for the approval box, naming the element an id stands for.
-    pub async fn describe(&self, args: &Value) -> String {
-        let text = |k: &str| args[k].as_str().unwrap_or_default().to_string();
-        let action = args["action"].as_str().unwrap_or_default();
-        match action {
-            "open" => format!("open {}", text("url")),
-            "press" => format!("press {}", text("key")),
-            "click" | "type" => {
-                let id = args["element"].as_i64().unwrap_or_default();
-                let found = async {
-                    let mut cdp = self.connect().await?;
-                    let place = cdp.eval("location.host").await?;
-                    let label = cdp.on_node(id, LABEL_JS, json!([])).await?;
-                    Ok::<_, String>(format!("{} on {}", label.as_str().unwrap_or(""), place.as_str().unwrap_or("")))
-                };
-                let target = found.await.unwrap_or_else(|_| format!("element #{id}, which could not be identified"));
-                if action == "click" { format!("click {target}") } else { format!("type into {target}: {}", text("text")) }
-            }
-            other => other.replace('_', " "),
-        }
     }
 
     pub async fn run(&self, tool: &str, args: &Value) -> Result<String, String> {
@@ -475,10 +448,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn asks_except_for_reading() {
-        assert!(!changes_page(AXTREE, &json!({})));
-        assert!(!changes_page(NAME, &json!({"action": "open", "url": "x"})));
-        assert!(changes_page(NAME, &json!({"action": "type", "element": 1, "text": "hi"})));
+    fn knows_what_presses_enter() {
         assert_eq!(presses_enter(NAME, &json!({"action": "type", "element": 1, "text": "hi"})), None);
         assert_eq!(presses_enter(NAME, &json!({"action": "type", "element": 1, "enter": true})), Some(Some(1)));
         assert_eq!(presses_enter(NAME, &json!({"action": "press"})), Some(None));

@@ -93,6 +93,75 @@ fn plain(text: &str) -> String {
     kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn folder(said: &str) -> Option<PathBuf> {
+    match said.trim_end_matches(" folder") {
+        "downloads" | "download" => dirs::download_dir(),
+        "documents" => dirs::document_dir(),
+        "desktop" => dirs::desktop_dir(),
+        "pictures" => dirs::picture_dir(),
+        "music" => dirs::audio_dir(),
+        "videos" => dirs::video_dir(),
+        "home" => dirs::home_dir(),
+        "recycle bin" => Some("shell:RecycleBinFolder".into()),
+        _ => None,
+    }
+}
+
+/// How a name sounds: its consonants, with those that speech recognition
+/// mixes up written the same way.
+pub fn sound(text: &str) -> String {
+    let letters: Vec<char> = text.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect();
+    let mut out = String::new();
+    for (at, &c) in letters.iter().enumerate() {
+        let next = letters.get(at + 1).copied().unwrap_or(' ');
+        let as_heard = match c {
+            'p' if next == 'h' => 'f',
+            'c' if matches!(next, 'e' | 'i') => 's',
+            'c' | 'g' | 'q' | 'k' => 'k',
+            'b' | 'p' => 'p',
+            'd' | 't' => 't',
+            'v' | 'f' => 'f',
+            'z' | 's' => 's',
+            'x' => {
+                out.push('k');
+                's'
+            }
+            'a' | 'e' | 'i' | 'o' | 'u' | 'h' => continue,
+            'y' | 'w' if at > 0 => continue,
+            c => c,
+        };
+        if !out.ends_with(as_heard) {
+            out.push(as_heard);
+        }
+    }
+    out
+}
+
+/// The one of `names` (how it is said, and what it is) that sounds most like
+/// `heard`. None if two different things do as well.
+pub fn nearest(names: &[(String, String)], heard: &str) -> Option<String> {
+    let (key, simple) = (sound(heard), plain(heard));
+    if key.len() < 3 {
+        return None;
+    }
+    let mut found: Vec<(usize, usize, &str)> = names
+        .iter()
+        .filter_map(|(said, name)| {
+            let other = sound(said);
+            let off = distance(&key, &other);
+            // A long name may have one sound wrong.
+            (off == 0 || (off == 1 && key.len().min(other.len()) >= 5)).then(|| (off, distance(&simple, said), name.as_str()))
+        })
+        .collect();
+    found.sort();
+    let best = found.first()?;
+    // Too little in common to be the same word.
+    if best.1 * 3 > simple.len().max(best.2.len()) * 2 || found.iter().any(|f| (f.0, f.1) == (best.0, best.1) && f.2 != best.2) {
+        return None;
+    }
+    Some(best.2.to_string())
+}
+
 /// How many letters differ. Speech often gets one or two wrong.
 pub fn distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
@@ -214,6 +283,34 @@ impl Opener {
         pick(&self.apps.lock().unwrap(), name).map(|(name, id)| Target::App { name: name.clone(), id: id.clone() })
     }
 
+    /// Whether there is something of this name, without asking Windows again.
+    pub fn knows(&self, name: &str) -> bool {
+        let said = plain(name);
+        link(name).is_some() || self.app(name).is_some() || SITES.iter().any(|(site, ..)| *site == said) || folder(&said).is_some()
+    }
+
+    /// The app or site whose name sounds like what was heard: "gel glitter" is
+    /// Calculator. None if nothing or more than one thing does.
+    pub fn sounds_like(&self, heard: &str) -> Option<String> {
+        let apps = self.apps.lock().unwrap();
+        let mut names: Vec<(String, String)> = Vec::new();
+        for (name, _) in apps.iter() {
+            let simple = plain(name);
+            if HELPERS.iter().any(|h| simple.contains(h)) {
+                continue;
+            }
+            names.push((simple, name.clone()));
+        }
+        // Short names count only for what is installed.
+        for (said, full) in ALSO {
+            if let Some((name, _)) = pick(&apps, full) {
+                names.push((said.into(), name.clone()));
+            }
+        }
+        names.extend(SITES.iter().map(|(said, name, _)| (said.to_string(), name.to_string())));
+        nearest(&names, heard)
+    }
+
     pub async fn find(&self, wanted: &str) -> Result<Target, String> {
         let wanted = wanted.trim().trim_matches('"').trim();
         if let Some(link) = link(wanted) {
@@ -238,17 +335,10 @@ impl Opener {
         if let Some((_, name, url)) = SITES.iter().find(|(site, ..)| *site == said) {
             return Ok(Target::Link { name: name.to_string(), url: url.to_string() });
         }
-        let folder = match said.trim_end_matches(" folder") {
-            "downloads" | "download" => dirs::download_dir(),
-            "documents" => dirs::document_dir(),
-            "desktop" => dirs::desktop_dir(),
-            "pictures" => dirs::picture_dir(),
-            "music" => dirs::audio_dir(),
-            "videos" => dirs::video_dir(),
-            "home" => dirs::home_dir(),
-            _ => None,
-        };
-        if let Some(path) = folder {
+        if said == "recycle bin" {
+            return Ok(Target::Path { name: "Recycle Bin".into(), path: "shell:RecycleBinFolder".into() });
+        }
+        if let Some(path) = folder(&said) {
             let name = format!("the {} folder", path.file_name().unwrap_or_default().to_string_lossy());
             return Ok(Target::Path { name, path });
         }
@@ -309,6 +399,19 @@ mod tests {
         for nothing in ["gmail", "banana", "paint", "", "the discussion"] {
             assert_eq!(pick(&apps, nothing), None, "{nothing}");
         }
+    }
+
+    #[test]
+    fn knows_apps_by_their_sound() {
+        let opener = Opener { apps: Mutex::new(apps()) };
+        for (heard, app) in [("gel glitter", "Calculator"), ("Gallegulator", "Calculator"), ("Calcolatore", "Calculator"), ("not bad", "Notepad"),
+            ("note bad", "Notepad"), ("krome", "Google Chrome"), ("you tube", "YouTube")] {
+            assert_eq!(opener.sounds_like(heard).as_deref(), Some(app), "{heard}");
+        }
+        for heard in ["carefully", "the door", "a file", "it", "my heart"] {
+            assert_eq!(opener.sounds_like(heard), None, "{heard}");
+        }
+        assert!(opener.knows("calculator") && opener.knows("downloads folder") && !opener.knows("gel glitter"));
     }
 
     #[test]

@@ -1,27 +1,38 @@
-//! Speech to text (Moonshine base if it is there, else tiny) and text to speech (Supertonic), both run
-//! on this computer through sherpa-onnx. Nothing is sent anywhere.
+//! Speech to text and text to speech (Supertonic), run on this computer
+//! through sherpa-onnx. Nothing is sent anywhere.
+//!
+//! Two recognisers work together. Nemotron, if it is installed, listens while
+//! the user speaks and knows Hindi. Moonshine (base if it is there, else tiny)
+//! knows only English, but that better and at once, so it has the last word there.
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Multipart},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Multipart, Path as Address, Query},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use sherpa_onnx::{
-    GenerationConfig, OfflineRecognizer, OfflineRecognizerConfig, OfflineTts, OfflineTtsConfig, Wave,
+    GenerationConfig, OfflineRecognizer, OfflineRecognizerConfig, OfflineTts, OfflineTtsConfig, OnlineRecognizer,
+    OnlineRecognizerConfig, OnlineStream, Wave,
 };
 use serde_json::{Value, json};
 
 use crate::{
     App,
     api::{AppState, fail},
+    hinglish,
+    instant::{Heard as Mending, Intent, mend, read},
     media::MAX_UPLOAD,
+    onevoice::OneVoice,
 };
 
 const THREADS: i32 = 4;
@@ -30,11 +41,44 @@ const VOICE_STEPS: i32 = 2;
 /// The recogniser is meant for short pieces.
 const PIECE_SECONDS: usize = 20;
 const MAX_SPOKEN: usize = 1_000;
+/// Samples a second, as the interface records.
+const RATE: usize = 16_000;
+/// The longest sentence kept; the interface cuts well before.
+const LONGEST: usize = 60 * RATE;
+/// A sentence nobody added to for this long was given up.
+const FORGOTTEN: Duration = Duration::from_secs(60);
+
+static OWN_NAME: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b[aou]lt?r[aou]n\b").unwrap());
+
+/// A sentence that is being spoken.
+#[derive(Default)]
+struct Sentence {
+    /// The user was heard in it.
+    mine: bool,
+    /// By now somebody else talks; nothing more is added.
+    over: bool,
+    stream: Option<OnlineStream>,
+    samples: Vec<f32>,
+    /// What the English recogniser made of the first so many samples.
+    english: (usize, String),
+}
+
+/// What a sentence says so far.
+#[derive(Default)]
+struct Said {
+    text: String,
+    /// If the user's voice is known: whether it was heard, and whether by now
+    /// somebody else goes on talking.
+    mine: Option<(bool, bool)>,
+}
 
 pub struct Speech {
+    pub one_voice: OneVoice,
     dir: PathBuf,
     ears: OnceLock<Option<OfflineRecognizer>>,
+    live: OnceLock<Option<OnlineRecognizer>>,
     voice: OnceLock<Option<OfflineTts>>,
+    sentences: Mutex<HashMap<String, (Instant, Arc<Mutex<Sentence>>)>>,
 }
 
 /// Where to cut long speech: the quietest moment near the end of each piece.
@@ -56,8 +100,9 @@ fn pieces(samples: &[f32], rate: usize) -> Vec<&[f32]> {
 }
 
 impl Speech {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir, ears: OnceLock::new(), voice: OnceLock::new() }
+    /// `voice` is where a recording of the user's voice is kept.
+    pub fn new(dir: PathBuf, voice: PathBuf) -> Self {
+        Self { one_voice: OneVoice::new(dir.join("voxlock"), voice), dir, ears: OnceLock::new(), live: OnceLock::new(), voice: OnceLock::new(), sentences: Mutex::default() }
     }
 
     fn file(&self, name: &str) -> Option<String> {
@@ -92,6 +137,23 @@ impl Speech {
         }).as_ref()
     }
 
+    /// Hears Hindi and English while they are spoken. Too big for GitHub, so
+    /// it is there only if the user installed it.
+    fn live(&self) -> Option<&OnlineRecognizer> {
+        self.live.get_or_init(|| {
+            if !self.dir.join("stt-live/encoder.int8.onnx").is_file() {
+                return None;
+            }
+            let mut config = OnlineRecognizerConfig::default();
+            config.model_config.num_threads = THREADS;
+            config.model_config.transducer.encoder = self.file("stt-live/encoder.int8.onnx");
+            config.model_config.transducer.decoder = self.file("stt-live/decoder.int8.onnx");
+            config.model_config.transducer.joiner = self.file("stt-live/joiner.int8.onnx");
+            config.model_config.tokens = self.file("stt-live/tokens.txt");
+            OnlineRecognizer::create(&config)
+        }).as_ref()
+    }
+
     fn voice(&self) -> Option<&OfflineTts> {
         self.voice.get_or_init(|| {
             if !self.can_speak() {
@@ -116,16 +178,21 @@ impl Speech {
         let speech = self.clone();
         std::thread::spawn(move || {
             speech.ears();
+            speech.live();
+            speech.one_voice.warm();
             speech.voice();
         });
     }
 
     /// The words in a WAV file.
     pub fn listen(&self, file: &Path) -> Result<String, &'static str> {
-        let ears = self.ears().ok_or("speech to text is not installed")?;
         let wave = Wave::read(&file.to_string_lossy()).ok_or("only 16-bit WAV audio can be read")?;
-        let rate = wave.sample_rate().max(1);
-        let words: Vec<String> = pieces(wave.samples(), rate as usize)
+        self.english(wave.samples(), wave.sample_rate().max(1))
+    }
+
+    fn english(&self, samples: &[f32], rate: i32) -> Result<String, &'static str> {
+        let ears = self.ears().ok_or("speech to text is not installed")?;
+        let words: Vec<String> = pieces(samples, rate as usize)
             .into_iter()
             .filter(|piece| !piece.is_empty())
             .filter_map(|piece| {
@@ -136,7 +203,120 @@ impl Speech {
             })
             .filter(|text| !text.is_empty())
             .collect();
-        Ok(words.join(" "))
+        Ok(OWN_NAME.replace_all(&words.join(" "), "Ultron").into_owned())
+    }
+
+    /// The next bit of a sentence that is being spoken, and what it says so
+    /// far. At its end the last word is spoken for good and it is forgotten.
+    fn hear(&self, id: &str, sound: &[f32], end: bool, check: &dyn Fn(&str) -> Mending) -> Result<Said, &'static str> {
+        let sentence = {
+            let mut all = self.sentences.lock().unwrap();
+            all.retain(|_, (touched, _)| touched.elapsed() < FORGOTTEN);
+            if end {
+                all.remove(id).map(|(_, s)| s).unwrap_or_default()
+            } else {
+                let kept = all.entry(id.to_string()).or_insert_with(|| (Instant::now(), Arc::default()));
+                kept.0 = Instant::now();
+                kept.1.clone()
+            }
+        };
+        let mut sentence = sentence.lock().unwrap();
+        let sentence = &mut *sentence;
+        if sentence.samples.len() + sound.len() > LONGEST {
+            return Err("that sentence is too long");
+        }
+        if !self.one_voice.is_on() {
+            sentence.samples.extend_from_slice(sound);
+            return self.words(sentence, sound, end, check).map(|text| Said { text, mine: None });
+        }
+        // What the recogniser has not heard yet.
+        let mut news = Vec::new();
+        if !sentence.over {
+            sentence.samples.extend_from_slice(sound);
+            if sentence.mine {
+                news.extend_from_slice(sound);
+                if !end && self.one_voice.is_others_turn(&sentence.samples) {
+                    sentence.over = true;
+                    // Most of what was heard lately is already theirs.
+                    sentence.samples.truncate(sentence.samples.len() - RATE);
+                    news.clear();
+                }
+            } else if self.one_voice.is_mine(&sentence.samples) {
+                sentence.mine = true;
+                news.clone_from(&sentence.samples);
+            }
+        }
+        // Somebody talked over the user, or it is not the user at all.
+        if end && !self.one_voice.is_mine(&sentence.samples) && let Some(kept) = self.one_voice.without_others(&sentence.samples) {
+            news.clone_from(&kept);
+            *sentence = Sentence { mine: true, over: sentence.over, samples: kept, ..Sentence::default() };
+        }
+        let mine = Some((sentence.mine, sentence.over));
+        if !sentence.mine {
+            return Ok(Said { text: String::new(), mine });
+        }
+        self.words(sentence, &news, end, check).map(|text| Said { text, mine })
+    }
+
+    /// The words of a sentence whose next bit is `sound`.
+    fn words(&self, sentence: &mut Sentence, sound: &[f32], end: bool, check: &dyn Fn(&str) -> Mending) -> Result<String, &'static str> {
+        let mut hindi = None;
+        if let Some(live) = self.live() {
+            let stream = sentence.stream.get_or_insert_with(|| {
+                let stream = live.create_stream();
+                // With "auto" it takes some Hindi for other languages.
+                stream.set_option("language", "hi-IN");
+                stream
+            });
+            let read = || {
+                while live.is_ready(stream) {
+                    live.decode(stream);
+                }
+                stream_text(live, stream)
+            };
+            stream.accept_waveform(RATE as i32, sound);
+            let mut text = read();
+            // The last words come out only when more sound follows them.
+            if end && hinglish::leaning(&text) >= 0 {
+                stream.accept_waveform(RATE as i32, &[0.0; RATE * 6 / 10]);
+                stream.input_finished();
+                text = read();
+            }
+            hindi = (hinglish::leaning(&text) > 0).then(|| hinglish::roman(&text));
+        }
+        if let Some(text) = hindi {
+            return Ok(text);
+        }
+        // Less than a second gives wild guesses, and once a second is enough.
+        let (read_to, ref known) = sentence.english;
+        if !end && sentence.samples.len() < read_to + RATE * 9 / 10 {
+            return Ok(known.clone());
+        }
+        sentence.english = (sentence.samples.len(), self.english(&sentence.samples, RATE as i32)?);
+        let text = sentence.english.1.clone();
+        if !end {
+            return Ok(text);
+        }
+        Ok(match check(&text) {
+            Mending::Fine => text,
+            Mending::Mended(meant) => meant,
+            Mending::Unsure => {
+                // The other recogniser heard it too, in its own way.
+                let second = self.live().zip(sentence.stream.as_ref()).map(|(live, stream)| {
+                    stream.accept_waveform(RATE as i32, &[0.0; RATE * 6 / 10]);
+                    stream.input_finished();
+                    while live.is_ready(stream) {
+                        live.decode(stream);
+                    }
+                    hinglish::roman(&stream_text(live, stream))
+                });
+                match second.map(|second| (check(&second), second)) {
+                    Some((Mending::Mended(meant), _)) => meant,
+                    Some((Mending::Fine, second)) if matches!(read(&second), Some(Intent::Open(_) | Intent::Window { .. })) => second,
+                    _ => text,
+                }
+            }
+        })
     }
 
     /// `text` spoken, written to a WAV file.
@@ -148,6 +328,62 @@ impl Speech {
             .ok_or("that could not be spoken")?;
         audio.save(&file.to_string_lossy()).then_some(()).ok_or("could not write the audio")
     }
+}
+
+fn stream_text(live: &OnlineRecognizer, stream: &OnlineStream) -> String {
+    live.get_result(stream).map(|r| r.text.trim().to_string()).unwrap_or_default()
+}
+
+#[derive(serde::Deserialize)]
+struct Heard {
+    #[serde(default)]
+    end: bool,
+}
+
+/// A sentence in bits, while it is spoken: 16-bit samples, 16,000 a second.
+async fn hear(state: AppState, Address(id): Address<String>, Query(heard): Query<Heard>, sound: Bytes) -> Response {
+    let samples = samples(&sound);
+    let app = state.0.clone();
+    let text = tokio::task::spawn_blocking(move || {
+        let opener = &app.pilot.opener;
+        app.speech.hear(&id, &samples, heard.end, &|text| mend(text, &|name| opener.knows(name), &|name| opener.sounds_like(name)))
+    })
+    .await;
+    match text.unwrap_or(Err("the recording could not be read")) {
+        Ok(Said { text, mine: None }) => Json(json!({"text": text})).into_response(),
+        Ok(Said { text, mine: Some((mine, over)) }) => Json(json!({"text": text, "mine": mine, "over": over})).into_response(),
+        Err(why) => fail(StatusCode::BAD_REQUEST, why),
+    }
+}
+
+fn my_voice(app: &App) -> Response {
+    let voice = &app.speech.one_voice;
+    Json(json!({"installed": voice.is_installed(), "learned": voice.is_on()})).into_response()
+}
+
+async fn known_voice(state: AppState) -> Response {
+    my_voice(&state.0)
+}
+
+/// Learn the user's voice from a recording, as `hear` takes it.
+async fn learn_voice(state: AppState, sound: Bytes) -> Response {
+    let app = state.0.clone();
+    match tokio::task::spawn_blocking(move || app.speech.one_voice.learn(&samples(&sound))).await {
+        Ok(Ok(())) => my_voice(&state.0),
+        Ok(Err(why)) => fail(StatusCode::BAD_REQUEST, &why),
+        Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "The recording could not be read"),
+    }
+}
+
+async fn forget_voice(state: AppState) -> Response {
+    match state.0.speech.one_voice.forget() {
+        Ok(()) => my_voice(&state.0),
+        Err(_) => fail(StatusCode::INTERNAL_SERVER_ERROR, "The recording of your voice could not be deleted"),
+    }
+}
+
+fn samples(sound: &[u8]) -> Vec<f32> {
+    sound.chunks_exact(2).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32_768.0).collect()
 }
 
 fn temporary() -> PathBuf {
@@ -205,6 +441,8 @@ pub fn routes() -> Router<Arc<App>> {
     Router::new()
         .route("/workspace/transcription-provider-type", get(kind))
         .route("/workspace/transcribe", post(transcribe).layer(DefaultBodyLimit::max(MAX_UPLOAD)))
+        .route("/workspace/hear/{id}", post(hear).layer(DefaultBodyLimit::max(LONGEST * 2)))
+        .route("/workspace/my-voice", get(known_voice).post(learn_voice).delete(forget_voice).layer(DefaultBodyLimit::max(LONGEST * 2)))
         .route("/tts", post(speak))
 }
 
@@ -220,5 +458,34 @@ mod tests {
         assert_eq!(found.iter().map(|p| p.len()).sum::<usize>(), samples.len());
         assert!(found.iter().all(|p| p.len() <= 2_000));
         assert!((1_700..1_800).contains(&found[0].len()), "{}", found[0].len());
+    }
+
+    /// What is heard in a folder of 16 kHz recordings, sent as the interface
+    /// does it: `EARS=folder cargo test hears_a_folder -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn hears_a_folder() {
+        let speech = Speech::new("models".into(), std::env::var("MY_VOICE").unwrap_or_default().into());
+        let _ = (speech.ears().is_some(), speech.live().is_some(), speech.one_voice.warm());
+        let mut files: Vec<_> = std::fs::read_dir(std::env::var("EARS").unwrap()).unwrap().flatten().map(|e| e.path()).collect();
+        files.retain(|f| f.extension().is_some_and(|e| e == "wav"));
+        files.sort();
+        for file in files {
+            let wave = Wave::read(&file.to_string_lossy()).unwrap();
+            assert_eq!(wave.sample_rate(), RATE as i32);
+            // The interface sends the silence before and after as well.
+            let sound = [vec![0.0; RATE * 4 / 10], wave.samples().to_vec(), vec![0.0; RATE * 7 / 10]].concat();
+            let (mut behind, mut live) = (0.0f32, Vec::new());
+            for bit in sound.chunks(RATE / 3) {
+                let begun = Instant::now();
+                live.push(speech.hear("a", bit, false, &|_| Mending::Fine).unwrap().text);
+                behind = (behind + begun.elapsed().as_secs_f32() - bit.len() as f32 / RATE as f32).max(0.0);
+            }
+            let begun = Instant::now();
+            let said = speech.hear("a", &[], true, &|_| Mending::Fine).unwrap();
+            let text = format!("{} {:?}", said.text, said.mine);
+            live.dedup();
+            println!("{}: {text}\n    after the pause {:.2}s; live: {}", file.file_stem().unwrap().to_string_lossy(), behind + begun.elapsed().as_secs_f32(), live.join(" > "));
+        }
     }
 }

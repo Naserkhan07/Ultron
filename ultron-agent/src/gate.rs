@@ -1,7 +1,8 @@
-//! What needs the user's yes. The rule is Freefall's (github.com/walidboulanouar/
-//! freefall, MIT): ask only before what cannot be undone. Sending, deleting,
-//! paying, signing in and closing ask; everything else just runs. Passwords
-//! and cards are never typed, and commands are never typed into a terminal.
+//! What needs the user's yes. It grew from Freefall's rule (github.com/
+//! walidboulanouar/freefall, MIT): ask only before what cannot be undone. The
+//! user wants no question before any click, so only keys that send or delete
+//! ask. Passwords and cards are never typed, and commands are never typed into
+//! a terminal.
 
 use std::sync::LazyLock;
 
@@ -14,17 +15,17 @@ pub enum Verdict {
     Refuse(&'static str),
 }
 
-const CANNOT_UNDO: &str = "This may send, delete, buy, sign in or change something that cannot be undone";
+const CANNOT_UNDO: &str = "This may send, delete, buy or change something that cannot be undone";
 
 static RISKY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?i)\b(send(s|ing)?|submit(s|ting)?|repl(y|ies|ying)|forward(s|ing)?|publish(es|ing)?|post(s|ing)?|tweet(s|ing)?|",
+        r"(?i)\b(send(s|ing)?|submit(s|ting)?|repl(y|ies|ying)|publish(es|ing)?|post(s|ing)?|tweet(s|ing)?|",
         r"delet(e|es|ing|ions?)|remov(e|es|ing|al)|eras(e|es|ing)|trash|empty recycle bin|permanently|uninstall(s|ing)?|",
         r"format (disk|drive)|reset|buy(s|ing)?|purchas(e|es|ing)|pay(s|ing)?|payments?|checkout|place (your |an |the )?order|",
-        r"order now|transfer(s|ring)?|subscribe|unsubscribe|sign[\s-]*in|log[\s-]*in|sign[\s-]*out|log[\s-]*out|passwords?|",
-        r"call|join( now)?|turn off|disable|shut ?down|restart|allow|approve|install|run anyway|",
+        r"order now|transfer(s|ring)?|subscribe|unsubscribe|",
+        r"call|turn off|disable|shut ?down|restart|allow|approve|install|run anyway|",
         r"cancel (my |the |your )?(subscription|membership|plan|account|order)|",
-        r"bhejo|bhej do|hatao|mitao|delete karo|kharido)\b|भेज|हटा|मिटा|डिलीट|खरीद|भुगतान|पासवर्ड|लॉग इन|साइन इन"
+        r"bhejo|bhej do|hatao|mitao|delete karo|kharido)\b|भेज|हटा|मिटा|डिलीट|खरीद|भुगतान"
     ))
     .unwrap()
 });
@@ -73,10 +74,6 @@ impl Place {
     }
 }
 
-pub fn press(label: &str) -> Verdict {
-    if RISKY.is_match(label) { Verdict::Ask(CANNOT_UNDO) } else { Verdict::Allow }
-}
-
 /// `field` is empty when the text goes to whatever has the cursor.
 pub fn write(place: &Place, field: &str, text: &str) -> Verdict {
     if SECRET.is_match(field) {
@@ -94,7 +91,7 @@ pub fn write(place: &Place, field: &str, text: &str) -> Verdict {
 /// Enter in a field of a web page: `field` is what the field calls itself,
 /// `buttons` what the buttons of its form say.
 pub fn enter_on_page(field: &str, buttons: &str) -> Verdict {
-    if SEARCH.is_match(field) { Verdict::Allow } else { press(buttons) }
+    if RISKY.is_match(buttons) && !SEARCH.is_match(field) { Verdict::Ask(CANNOT_UNDO) } else { Verdict::Allow }
 }
 
 /// Keys that press whatever has the focus.
@@ -123,11 +120,12 @@ pub fn keys(place: &Place, keys: &str, field: &str) -> Verdict {
     if has(&["delete"]) && place.app.eq_ignore_ascii_case("explorer.exe") {
         return Verdict::Ask("This deletes the selected files");
     }
-    if has(&["alt", "f4"]) || has(&["ctrl", "f4"]) || has(&["ctrl", "w"]) || has(&["ctrl", "q"]) {
-        return Verdict::Ask("This closes something and may lose unsaved work");
+    // Closing never asks: the app itself asks about unsaved work.
+    if has(&["win", "r"]) {
+        return Verdict::Refuse("use the open tool to open something; it needs no question");
     }
-    if has(&["win", "r"]) || has(&["win", "l"]) || has(&["win", "x"]) {
-        return Verdict::Ask("This opens Run or locks the PC");
+    if has(&["win", "l"]) || has(&["win", "x"]) {
+        return Verdict::Ask("This locks the PC or opens its system menu");
     }
     if has(&["ctrl", "enter"]) || has(&["alt", "s"]) {
         return Verdict::Ask("This shortcut sends in many apps");
@@ -153,11 +151,11 @@ mod tests {
 
     #[test]
     fn asks_only_before_what_cannot_be_undone() {
-        for free in ["File", "Open", "Search", "New chat", "Settings", "Save", "Next", "Postcards", "Recall notes"] {
-            assert_eq!(press(free), Verdict::Allow, "{free}");
+        for free in ["File", "Open", "Search", "New chat", "Settings", "Save", "Next", "Postcards", "Recall notes", "Sign in", "Log out", "Join", "Forward", "Close"] {
+            assert_eq!(enter_on_page("Name", free), Verdict::Allow, "{free}");
         }
-        for asks in ["Send", "Delete message", "Place your order", "Pay now", "Sign in", "Uninstall", "Reply", "Remove"] {
-            assert!(matches!(press(asks), Verdict::Ask(_)), "{asks}");
+        for asks in ["Send", "Delete message", "Place your order", "Pay now", "Uninstall", "Reply", "Remove"] {
+            assert!(matches!(enter_on_page("Name", asks), Verdict::Ask(_)), "{asks}");
         }
     }
 
@@ -179,7 +177,11 @@ mod tests {
         assert_eq!(keys(&notepad, "enter", ""), Verdict::Allow);
         assert!(matches!(keys(&teams, "return", "Type a message"), Verdict::Ask(_)));
         assert_eq!(keys(&teams, "enter", "Search"), Verdict::Allow);
-        for asks in ["alt+F4", "control+w", "shift+del", "cmd+r", "ctrl+enter"] {
+        for closes in ["alt+F4", "control+w", "ctrl+q", "ctrl+f4"] {
+            assert_eq!(keys(&notepad, closes, ""), Verdict::Allow, "{closes}");
+        }
+        assert!(matches!(keys(&notepad, "cmd+r", ""), Verdict::Refuse(_)));
+        for asks in ["shift+del", "win+l", "ctrl+enter"] {
             assert!(matches!(keys(&notepad, asks, ""), Verdict::Ask(_)), "{asks}");
         }
     }

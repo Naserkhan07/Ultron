@@ -8,6 +8,7 @@ import { microphoneProblem, openEars, type Ears } from "./ears";
 import { createMouth, spoken } from "./mouth";
 import { Face, type FaceState } from "./face";
 import { Companion } from "./companion";
+import { MyVoice } from "./my-voice";
 
 /** Saying just one of these stops Ultron, with no answer. */
 const STOP = /^(ok(ay)?[ ,]+)?(ultron[ ,]+)?(stop|wait|hold on|enough|quiet|shut up|ruko|bas|chup)( it)?([ ,]+(ultron|please))?[ .!]*$/i;
@@ -109,6 +110,10 @@ export function VoicePage({
   const [queued, setQueued] = useState<string>();
   const [problem, setProblem] = useState<string>();
   const [beat, setBeat] = useState<"wake" | "success" | "error">();
+
+  /** Somebody else spoke just now. */
+  const [ignored, setIgnored] = useState(false);
+  const ignoring = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   const ears = useRef<Ears | undefined>(undefined);
   const said = useRef({ text: "", until: 0 });
@@ -219,6 +224,11 @@ export function VoicePage({
       ears.current = await openEars({
         pauseMs: 800,
         onStart: () => hold(),
+        onOther: () => {
+          setIgnored(true);
+          clearTimeout(ignoring.current);
+          ignoring.current = setTimeout(() => setIgnored(false), 2000);
+        },
         onLive: (text) => hearNow.current(text, false),
         onSentence: (text) => hearNow.current(text, true),
         onError: (error) => setProblem(`That could not be understood: ${error.message}`),
@@ -376,7 +386,9 @@ export function VoicePage({
           ? (DOING[toolName] ?? `Using ${toolName}`)
           : "Getting your answer"
         : microphone === "on"
-          ? "Listening"
+          ? ignored
+            ? "Not your voice, ignored"
+            : "Listening"
           : microphone === "opening"
             ? "Opening the microphone…"
             : "Microphone is off";
@@ -473,6 +485,8 @@ export function VoicePage({
         )}
         {problem ? <p role="alert" className="text-destructive line-clamp-3 text-sm">{problem}</p> : null}
       </div>
+
+      <MyVoice onStart={deafen} onDone={() => void listen()} />
 
       <div className="pt-3 pb-8">
         <Button
