@@ -29,9 +29,9 @@ use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject,
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow, SetWindowLongW, SetWindowPos,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowLongW, SetWindowPos,
     GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, MSG, SM_SWAPBUTTON, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    STYLESTRUCT, WM_HOTKEY, WM_NCACTIVATE, WM_NCPAINT, WM_STYLECHANGING, WS_CAPTION, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    STYLESTRUCT, WM_HOTKEY, WM_NCACTIVATE, WM_NCPAINT, WM_STYLECHANGING, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
@@ -76,6 +76,8 @@ enum Ask {
     Shape(Vec<[i32; 4]>),
     /// Move the companion with the mouse, held at this point of its page.
     Drag(f64, f64),
+    /// The user types to the companion, or has finished.
+    Keys(bool),
     Toggle,
 }
 
@@ -88,6 +90,7 @@ impl Ask {
             "float" => Some(Ask::Float(chat)),
             "restore" => Some(Ask::Restore(chat)),
             "hide" => Some(Ask::Hide),
+            "keys" => Some(Ask::Keys(rest == "on")),
             "size" | "drag" => {
                 let (x, y) = rest.split_once(',')?;
                 let number = |n: &str| n.parse().ok().filter(|n: &f64| n.is_finite());
@@ -153,7 +156,8 @@ fn give_back_keyboard() {
         while !window.is_null() {
             let mut cloaked = 0u32;
             DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4);
-            let tool = GetWindowLongW(window, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0;
+            // Nor one that is always on top, like the small window of a meeting.
+            let tool = GetWindowLongW(window, GWL_EXSTYLE) as u32 & (WS_EX_TOOLWINDOW | WS_EX_TOPMOST) != 0;
             if IsWindowVisible(window) != 0 && IsIconic(window) == 0 && cloaked == 0 && !tool && GetWindowTextLengthW(window) > 0 && !is_ours(window) {
                 SetForegroundWindow(window);
                 return;
@@ -161,6 +165,33 @@ fn give_back_keyboard() {
             window = GetWindow(window, GW_HWNDNEXT);
         }
     }
+}
+
+/// The companion never takes the keyboard, except while the user types to it.
+/// `before` is the window they came from, which gets the keyboard back.
+fn keyboard(page: &WebView, window: &Window, on: bool, before: &mut isize) {
+    let front = unsafe { GetForegroundWindow() };
+    if on {
+        if !is_ours(front) {
+            *before = front as isize;
+        }
+        window.set_focusable(true);
+        window.set_focus();
+        let _ = page.focus();
+        return;
+    }
+    let back = std::mem::take(before) as HWND;
+    // Unless the user has gone to another window by themselves.
+    if is_ours(front) {
+        unsafe {
+            if !back.is_null() && IsWindow(back) != 0 && IsIconic(back) == 0 {
+                SetForegroundWindow(back);
+            } else {
+                give_back_keyboard();
+            }
+        }
+    }
+    window.set_focusable(false);
 }
 
 /// Makes the companion as large as it needs, with its middle where it was.
@@ -376,6 +407,7 @@ fn window(url: &str, data: &Path, agent: Agent, problem: Option<String>) -> Resu
     let url = url.to_string();
     let mut floating: Option<(WebView, Window)> = None;
     let mut just_opened = false;
+    let mut typed_from = 0isize;
     event_loop.run(move |event, target, control| {
         *control = ControlFlow::Wait;
         match event {
@@ -429,6 +461,11 @@ fn window(url: &str, data: &Path, agent: Agent, problem: Option<String>) -> Resu
                     Ask::Drag(x, y) => {
                         if let Some((_, window)) = &floating {
                             drag(window, x, y);
+                        }
+                    }
+                    Ask::Keys(on) => {
+                        if let Some((page, window)) = &floating {
+                            keyboard(page, window, on, &mut typed_from);
                         }
                     }
                     _ => {}
@@ -532,6 +569,7 @@ mod tests {
         assert_eq!(Ask::read("float:ab-12"), Some(Ask::Float("ab-12".into())));
         assert_eq!(Ask::read("restore:x');alert(1)//"), Some(Ask::Restore("xalert1".into())));
         assert_eq!(Ask::read("hide:"), Some(Ask::Hide));
+        assert_eq!((Ask::read("keys:on"), Ask::read("keys:off")), (Some(Ask::Keys(true)), Some(Ask::Keys(false))));
         assert_eq!(Ask::read("size:300,9000"), Some(Ask::Size(300.0, 640.0)));
         assert_eq!(Ask::read("drag:88,-4"), Some(Ask::Drag(88.0, -4.0)));
         assert_eq!(Ask::read("shape:0,-4,20,30;5,6,7,8"), Some(Ask::Shape(vec![[0, -4, 20, 30], [5, 6, 7, 8]])));

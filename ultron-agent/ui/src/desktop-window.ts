@@ -19,6 +19,8 @@ export const toWindow = {
   restore: (chat?: string) => ipc?.postMessage(`restore:${chat ?? ""}`),
   /** Close the companion and leave the main window as it is. */
   hide: () => ipc?.postMessage("hide:"),
+  /** Take the keyboard to type here, or give it back to the app it came from. */
+  keys: (on: boolean) => ipc?.postMessage(`keys:${on ? "on" : "off"}`),
   size: (width: number, height: number) => ipc?.postMessage(`size:${Math.ceil(width)},${Math.ceil(height)}`),
   /** The parts of the page that show something. The window is cut to them. */
   shape: (boxes: [number, number, number, number][]) =>

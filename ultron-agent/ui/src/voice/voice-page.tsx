@@ -355,6 +355,29 @@ export function VoicePage({
     }
   }, [approvals, say]);
 
+  // Typing to the small face. The microphone rests meanwhile, so that nothing
+  // said in the room is sent as well.
+  const [typing, setTyping] = useState(false);
+  const wasOn = useRef(false);
+  const type = (on: boolean) => {
+    if (on === typing) return;
+    setTyping(on);
+    if (on) {
+      wasOn.current = microphone !== "off";
+      deafen();
+    } else if (wasOn.current) void listen();
+  };
+  const sendTyped = (text: string) => {
+    if (STOP.test(text)) {
+      interrupt();
+      void fetch("/api/day/hush", { method: "POST" }).catch(() => {});
+      return;
+    }
+    if (mouth.busy) interrupt();
+    setProblem(undefined);
+    setQueued(text);
+  };
+
   const press = () => {
     if (turn || speaking) interrupt();
     else if (microphone === "on") deafen();
@@ -385,7 +408,7 @@ export function VoicePage({
   const waiting = approvals.length > 0;
   const busy = Boolean(turn) || Boolean(queued);
 
-  const idle = !busy && !speaking && !waiting && !live && !draft;
+  const idle = !busy && !speaking && !waiting && !live && !draft && !typing;
   const quiet = useRef(onQuiet);
   quiet.current = onQuiet;
   useEffect(() => {
@@ -408,7 +431,9 @@ export function VoicePage({
               : "tool"
             : "think"
           : (beat ?? (microphone === "on" ? "listen" : "idle"));
-  const label = waiting
+  const label = typing && !busy && !speaking
+    ? "Type your task"
+    : waiting
     ? "Waiting for your permission"
     : speaking
       ? "Speaking"
@@ -446,6 +471,9 @@ export function VoicePage({
         answerApproval={answerApproval}
         onPress={press}
         onClose={onClose}
+        typing={typing}
+        onTyping={type}
+        onSend={sendTyped}
       />
     );
 

@@ -82,7 +82,7 @@ Hands-free. It listens until you have finished, answers aloud, and listens again
 
 **Floating face**
 
-`Ctrl+Shift+Space` from anywhere: its face floats over your other apps, so you can talk to Ultron while it works in them.
+`Ctrl+Shift+Space` from anywhere: its face floats over your other apps, so you can talk to Ultron while it works in them. Rather type? Click its pencil.
 
 </td>
 </tr>

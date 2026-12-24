@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Maximize2Icon, MicIcon, MicOffIcon, SquareIcon } from "lucide-react";
+import { ArrowUpIcon, Maximize2Icon, MicIcon, MicOffIcon, PencilIcon, SquareIcon } from "lucide-react";
 import type { Approval } from "../api";
 import { toWindow } from "../desktop-window";
 import { cn } from "@/lib/utils";
@@ -26,6 +26,9 @@ export function Companion({
   answerApproval,
   onPress,
   onClose,
+  typing,
+  onTyping,
+  onSend,
 }: {
   state: FaceState;
   label: string;
@@ -40,6 +43,10 @@ export function Companion({
   answerApproval: (id: string, approved: boolean) => Promise<void>;
   onPress: () => void;
   onClose: () => void;
+  /** The box to type in is open. */
+  typing: boolean;
+  onTyping: (on: boolean) => void;
+  onSend: (text: string) => void;
 }) {
   // The answer stays a while, then makes room for the app underneath.
   const [faded, setFaded] = useState(false);
@@ -52,7 +59,7 @@ export function Companion({
 
   const words = problem ?? (hearing || (faded ? "" : saying));
   // Just the body, unless there is something to read beside it.
-  const width = approval || words ? 420 : task ? 300 : 224;
+  const width = approval || words ? 420 : typing ? 340 : task ? 300 : 224;
 
   // The window is only as large as what it shows, and cut to the outline of the
   // body and the words, so the app underneath can be seen and clicked around it.
@@ -91,6 +98,23 @@ export function Companion({
     return () => watch.disconnect();
   }, [width]);
 
+  // Typing needs the keyboard, which otherwise stays with the app underneath.
+  const [text, setText] = useState("");
+  const field = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (!typing) return;
+    toWindow.keys(true);
+    field.current?.focus();
+    return () => toWindow.keys(false);
+  }, [typing]);
+  const send = () => {
+    const wish = text.trim();
+    if (!wish) return;
+    setText("");
+    onTyping(false);
+    onSend(wish);
+  };
+
   const question = useRef<HTMLDivElement>(null);
   // A press turns into a drag once the pointer moves.
   const from = useRef<{ x: number; y: number } | undefined>(undefined);
@@ -125,10 +149,51 @@ export function Companion({
         <button type="button" onClick={onPress} aria-label={busy ? "Stop" : "Microphone"} className={pillButton}>
           {busy ? <SquareIcon className="size-2.5 fill-current" /> : microphone === "off" ? <MicOffIcon className="size-3" /> : <MicIcon className="size-3" />}
         </button>
+        <button
+          type="button"
+          onClick={() => onTyping(!typing)}
+          aria-label="Type a task"
+          title="Type a task"
+          aria-expanded={typing}
+          className={cn(pillButton, typing && "bg-white/20 text-white")}
+        >
+          <PencilIcon className="size-3" />
+        </button>
         <button type="button" onClick={onClose} aria-label="Back to the Ultron window" title="Back to the Ultron window" className={pillButton}>
           <Maximize2Icon className="size-3" />
         </button>
       </div>
+
+      {typing ? (
+        <div className="mt-2 flex w-full max-w-80 items-end gap-1.5 rounded-2xl border border-white/15 bg-black/90 py-1.5 pr-1.5 pl-3 shadow-lg focus-within:border-white/35">
+          <textarea
+            ref={field}
+            value={text}
+            rows={1}
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Escape") onTyping(false);
+              else if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                send();
+              }
+            }}
+            aria-label="Task for Ultron"
+            placeholder="What should Ultron do?"
+            className="field-sizing-content max-h-28 min-w-0 flex-1 resize-none bg-transparent py-1 text-sm leading-snug text-white outline-none select-text placeholder:text-white/45"
+          />
+          <button
+            type="button"
+            onClick={send}
+            disabled={!text.trim()}
+            aria-label="Send"
+            className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-full bg-white text-black transition-opacity disabled:cursor-default disabled:opacity-30"
+          >
+            <ArrowUpIcon className="size-4" />
+          </button>
+        </div>
+      ) : null}
 
       {approval ? (
         <div ref={question} role="alert" className="mt-2 w-full rounded-2xl border border-white/10 bg-black/90 p-3 text-left text-[13px] text-white shadow-lg">

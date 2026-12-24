@@ -32,6 +32,8 @@ away and a small face stays on top of your other apps, with a line that says wha
 
 - Talk as in Voice Mode. Click the face to stop Ultron or to turn the microphone on and off.
 - Only its body and its words take up room: you can see and click your app right beside it. Drag the face to move it. **Allow** and **Deny** appear under it when Ultron needs a yes.
+- Click the pencil beside the status to type a task instead of saying it. `Enter` sends, `Esc` closes the box. The microphone
+  rests while the box is open.
 - Press `Ctrl+Shift+Space` again, or the arrows beside the status, to go back with the same chat.
 - The pointer moves to what Ultron is about to press. Move the mouse and it lets go.
 
