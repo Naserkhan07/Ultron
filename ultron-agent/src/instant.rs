@@ -594,7 +594,8 @@ pub fn read(text: &str) -> Option<Intent> {
         return act(format!("type \"{}\"", words.replace('\\', "\\\\").replace('"', "\\\"")), "Typed it.".into());
     }
     let plain = |name: &str| {
-        let name = ARTICLE.replace(name, "");
+        let name = crate::opener::without_local(name);
+        let name = ARTICLE.replace(&name, "");
         let name = EXTRA.replace(&name, "").trim().to_string();
         let fits = !name.is_empty() && name.split(' ').count() <= 4 && !TASK.is_match(&name);
         (fits && !VAGUE.contains(&name.to_lowercase().as_str())).then_some(name)
@@ -743,6 +744,8 @@ mod tests {
         assert_eq!(read("click on Teams in the taskbar"), Some(Intent::Open("Teams".into())));
 
         let open = |app: &str| Intent::Open(app.into());
+        assert_eq!(read("Start my Polarian from local."), Some(open("Polarian")));
+        assert_eq!(read("Okay, start a pollven from local."), Some(open("pollven")));
         let nine = || Intent::Click { how: Click::Left, what: "9".into() };
         assert_eq!(read_all("Open carefully then open Gallegulator."), Some(vec![open("carefully"), open("Gallegulator")]));
         assert_eq!(read_all("Now close get greater. Close calculator"), Some(vec![window("close", "get greater"), window("close", "calculator")]));

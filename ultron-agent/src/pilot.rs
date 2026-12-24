@@ -1235,8 +1235,11 @@ impl Pilot {
                     return Err("missing argument 'what'".into());
                 }
                 let target = self.opener.find(&what).await?;
+                if let Some(said) = self.opener.server(&target).await {
+                    return said;
+                }
                 let Some(window) = self.open(&app.desktop, &target).await? else {
-                    return Err(format!("Windows was asked to open {}, but no window came up within 10 seconds", target.name()));
+                    return Err(format!("Windows was asked to open {}, but no window came up within 10 seconds. Tell the user that; do not look for it with commands.", target.name()));
                 };
                 finder::settle(&window.id, Duration::from_millis(2_500)).await;
                 // The title settles while the app loads.
@@ -1355,6 +1358,9 @@ impl Pilot {
                     Err(_) if BROWSER_NAMES.contains(&what.to_lowercase().as_str()) => (self.opener.find("browser").await.ok()?, true),
                     Err(_) => return None,
                 };
+                if let Some(said) = self.opener.server(&target).await {
+                    return Some((OPEN, json!({"what": target.name()}), said));
+                }
                 let _hands = self.hands.lock().await;
                 let mut result = self.open(desktop, &target).await.and_then(|w| opened(&target, w));
                 if other && result.is_ok() {

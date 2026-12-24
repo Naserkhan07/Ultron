@@ -52,7 +52,7 @@ pub fn definitions() -> Value {
         tool("edit_file", "Replace every occurrence of old_text with new_text in a file.",
             json!({"file_path": path, "old_text": {"type": "string"}, "new_text": {"type": "string"}}),
             &["file_path", "old_text", "new_text"]),
-        tool("execute_shell_command", &format!("Run a {shell} command and return its output."),
+        tool("execute_shell_command", &format!("Run a {shell} command and return its output. Only {shell} syntax: no cmd switches such as /s, no grep. Not for opening or finding apps."),
             json!({"command": {"type": "string"}, "timeout": {"type": "integer", "description": "Seconds, at most 300"},
                    "cwd": path}),
             &["command"]),
@@ -178,6 +178,7 @@ impl Tools {
             "execute_shell_command" if only_closes(args["command"].as_str().unwrap_or_default()) => {
                 return Access::Refused("this would lose unsaved work; close it with act, app and the line \"window close\", which needs no question");
             }
+            "execute_shell_command" if only_looks(args["command"].as_str().unwrap_or_default()) => return Access::Allowed,
             "execute_shell_command" => return Access::Ask("Shell commands can change anything on this computer"),
             "read_file" | "write_file" | "edit_file" => ("file_path", ""),
             "list_dir" | "grep_search" | "glob_search" => ("path", "."),
@@ -524,6 +525,39 @@ fn is_single(command: &str) -> bool {
     !command.contains([';', '&', '|', '<', '>', '`', '$', '(', ')', '{', '}', '\n', '\r'])
 }
 
+/// Whether a command only lists names: files, programs, services. Not what is in
+/// files, which may be private, and nothing that is not known here.
+fn only_looks(command: &str) -> bool {
+    const LISTS: [&str; 20] = ["dir", "ls", "gci", "get-childitem", "where.exe", "get-service", "gsv", "get-process", "gps", "ps", "get-command", "gcm",
+        "get-startapps", "test-path", "get-date", "hostname", "tasklist", "get-volume", "get-location", "pwd"];
+    const SHOWS: [&str; 16] = ["findstr", "findstr.exe", "select-string", "sls", "select-object", "select", "sort-object", "sort", "where-object", "where", "measure-object",
+        "measure", "format-table", "ft", "format-list", "fl"];
+    const OPTIONS: [&str; 26] = ["-recurse", "-r", "-filter", "-name", "-include", "-exclude", "-file", "-directory", "-force", "-depth", "-erroraction", "-ea",
+        "-first", "-last", "-property", "-expandproperty", "-descending", "-unique", "-autosize", "-like", "-match", "-eq", "-ne", "-pattern", "-displayname", "-simplematch"];
+    let lower = command.trim().to_lowercase();
+    // Ultron's own folder holds keys. "//" and "\\\\" reach other computers.
+    if lower.is_empty() || lower.contains([';', '&', '<', '>', '`', '$', '(', ')', '{', '}', '@', '\n', '\r']) || lower.contains("\\\\") || lower.contains("//") || lower.contains("ultron") {
+        return false;
+    }
+    lower.split('|').enumerate().all(|(at, part)| {
+        let mut words = part.split_whitespace();
+        let Some(first) = words.next() else { return false };
+        let known = if at == 0 { LISTS.contains(&first) } else { SHOWS.contains(&first) };
+        known && words.all(|word| {
+            let word = word.trim_matches(['"', '\'', ',']);
+            if word.starts_with('-') {
+                return OPTIONS.contains(&word);
+            }
+            if at > 0 {
+                // A path here would show what is in that file.
+                return !word.contains(['\\', ':']) && (!word.contains('/') || ["/i", "/n", "/r", "/l"].contains(&word)) && (!first.starts_with("findstr") || !word.contains(['.', '*']));
+            }
+            // "env:" and "hklm:" are no folders; a drive has one letter.
+            word.match_indices(':').all(|(i, _)| i == 1 && word.as_bytes()[0].is_ascii_alphabetic())
+        })
+    })
+}
+
 /// A single command that opens something by a path, without options.
 fn only_opens(command: &str) -> bool {
     let lower = command.trim().to_lowercase();
@@ -550,6 +584,19 @@ fn is_plain_close(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn looking_never_asks() {
+        for free in [r#"dir "C:\Users\Me" /s"#, r"Get-ChildItem C:\ -Recurse -Filter *polarion* -ErrorAction SilentlyContinue", "Get-Service", "Get-Service *polarion* | Select-Object Name, Status",
+            r"dir C:\Users\Me /s /b | findstr /i polarion", "where.exe java", "Get-Process | Sort-Object CPU -Descending | Select-Object -First 5", "tasklist"] {
+            assert!(only_looks(free), "{free}");
+        }
+        for asks in ["", "del a.txt", "dir; del a", "dir > a.txt", "dir env:", "dir variable:", r"dir hklm:\software", r"dir \\server\x", "dir //server/x", r"dir C:\Users\Me\.ultron",
+            "dir | remove-item", "dir | ri", r"dir | findstr /g:C:\secret.txt x", "dir | findstr key secrets.txt", r"dir | select-string -path C:\a -pattern x", "Get-Service | Stop-Service",
+            "Get-Process -ComputerName x", "gc a.txt", "type a.txt", "dir $(del a)", "Get-Service | % { $_ }", "dir\ndel a"] {
+            assert!(!only_looks(asks), "{asks}");
+        }
+    }
 
     #[test]
     fn opening_and_closing_never_ask() {

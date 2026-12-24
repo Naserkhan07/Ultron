@@ -86,11 +86,48 @@ const DOCUMENTS: [&str; 26] = [
 ];
 
 /// What speech recognition makes of names that are said often.
-const MISHEARD: [(&str, &[&str]); 2] = [
+const MISHEARD: [(&str, &[&str]); 3] = [
+    ("polarion", &["polarian", "pollven", "polaris", "polar ian", "polarium", "pollarion", "polar in", "polar iron", "polarions"]),
     ("brave", &["brace", "braces", "braid", "braids", "braves", "bravo", "breve", "brief", "braze", "grave", "rave", "brave's", "brev", "bray"]),
     ("microsoft edge", &["itch", "age", "hedge", "edges", "ledge"]),
 ];
 const HELPERS: [&str; 6] = ["uninstall", "readme", "documentation", "website", "release notes", "help"];
+
+/// Entries that end or remove something. They are never meant by a name alone.
+const HARMFUL: [&str; 7] = ["shutdown", "shut", "stop", "remove", "repair", "restart", "reset"];
+/// Words around the name of a server in the Start menu.
+const AROUND: [&str; 8] = ["open", "start", "web", "portal", "server", "service", "console", "local"];
+
+/// "Polarion from local" is Polarion.
+pub fn without_local(said: &str) -> String {
+    static LOCAL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)^(?P<a>.+?)\s+(?:(?:from|on|in)\s+(?:my\s+|the\s+)?local(?:\s*host)?(?:\s+(?:pc|machine|system|computer|laptop))?|locally)$").unwrap()
+    });
+    LOCAL.captures(said.trim()).and_then(|m| m.name("a")).map_or(said.trim(), |m| m.as_str()).to_string()
+}
+
+/// Whether the Windows service of this name runs; None if there is none.
+async fn service_runs(name: &str) -> Option<bool> {
+    let mut command = Command::new("sc.exe");
+    command.args(["query", name]).kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    let output = tokio::time::timeout(Duration::from_secs(5), command.output()).await.ok()?.ok()?;
+    // 4 is running and 2 is starting, in every language of Windows.
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    let state = said.lines().filter_map(|l| l.split_once(':')?.1.split_whitespace().next()?.parse::<u32>().ok()).nth(1);
+    output.status.success().then(|| matches!(state, Some(2 | 4)))
+}
+
+/// The page an internet shortcut leads to.
+fn page_of(id: &str) -> Option<String> {
+    if !id.to_lowercase().ends_with(".url") {
+        return None;
+    }
+    let text = std::fs::read_to_string(id).ok()?;
+    let url = text.lines().find_map(|l| l.trim().strip_prefix("URL="))?.trim().to_string();
+    (url.starts_with("http://") || url.starts_with("https://")).then_some(url)
+}
 
 fn plain(text: &str) -> String {
     let kept: String =
@@ -203,6 +240,11 @@ fn pick<'a>(apps: &'a [(String, String)], wanted: &str) -> Option<&'a (String, S
                 return None;
             }
             let parts: Vec<&str> = name.split(' ').collect();
+            if HARMFUL.iter().any(|h| parts.contains(h) && !words.contains(h)) {
+                return None;
+            }
+            // Its page before what starts its server.
+            let kind = if parts[0] == "open" { 0 } else if parts[0] == "start" { 2 } else { 1 };
             let grade = if name == wanted {
                 0
             } else if name.starts_with(&format!("{wanted} ")) {
@@ -216,7 +258,7 @@ fn pick<'a>(apps: &'a [(String, String)], wanted: &str) -> Option<&'a (String, S
             } else {
                 return None;
             };
-            Some(((grade, name.len()), app))
+            Some(((grade, kind, name.len()), app))
         })
         .min_by_key(|(grade, _)| *grade)
         .map(|(_, app)| app)
@@ -312,7 +354,41 @@ impl Opener {
     }
 
     fn app(&self, name: &str) -> Option<Target> {
-        pick(&self.apps.lock().unwrap(), name).map(|(name, id)| Target::App { name: name.clone(), id: id.clone() })
+        pick(&self.apps.lock().unwrap(), &without_local(name)).map(|(name, id)| match page_of(id) {
+            Some(url) => Target::Link { name: name.strip_prefix("Open ").unwrap_or(name).to_string(), url },
+            None => Target::App { name: name.clone(), id: id.clone() },
+        })
+    }
+
+    /// A server has no window, so what there is to say about it instead. None
+    /// for anything else, and for the page of a server that runs.
+    pub async fn server(&self, target: &Target) -> Option<Result<String, String>> {
+        let name = plain(target.name());
+        let base = name.split(' ').filter(|w| !AROUND.contains(w)).collect::<Vec<_>>().join(" ");
+        if base.is_empty() || base == name || HARMFUL.iter().any(|h| name.split(' ').any(|w| w == *h)) {
+            return None;
+        }
+        let runs = service_runs(&base).await?;
+        let title = target.name().split(' ').find(|w| w.to_lowercase() == base).unwrap_or(&base).to_string();
+        if runs {
+            return name.starts_with("start ").then(|| Ok(format!("The {title} server is already running. Say \"open {title}\" for its page.")));
+        }
+        let starter = {
+            let apps = self.apps.lock().unwrap();
+            let found = apps.iter().find(|(app, _)| [format!("start {base} server"), format!("start {base} service"), format!("start {base}")].contains(&plain(app)));
+            found.map(|(name, id)| Target::App { name: name.clone(), id: id.clone() })
+        };
+        let Some(starter) = starter else { return Some(Err(format!("The {title} server is not running, and I found nothing that starts it."))) };
+        if let Err(why) = self.start(&starter) {
+            return Some(Err(why));
+        }
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if service_runs(&base).await == Some(true) {
+                return Some(Ok(format!("The {title} server was off, so I started it. It needs a minute or two; then say \"open {title}\".")));
+            }
+        }
+        Some(Err(format!("The {title} server is off. I asked Windows to start it, but it has not started; it may need your yes as administrator.")))
     }
 
     /// Whether there is something of this name, without asking Windows again.
@@ -355,7 +431,8 @@ impl Opener {
     }
 
     pub async fn find(&self, wanted: &str) -> Result<Target, String> {
-        let wanted = wanted.trim().trim_matches('"').trim();
+        let wanted = without_local(wanted.trim().trim_matches('"'));
+        let wanted = wanted.as_str();
         if let Some(link) = link(wanted) {
             return Ok(link);
         }
@@ -449,6 +526,23 @@ mod tests {
     }
 
     #[test]
+    fn opens_the_page_of_a_server_and_never_ends_it() {
+        let list: Vec<(String, String)> = ["Shutdown Polarion Server", "Start Polarion Server", "Start Apache, PostgreSQL and Polarion Server", "Open Polarion Web Portal", "Eclipse IDE"]
+            .iter().map(|n| (n.to_string(), format!("id-{n}"))).collect();
+        for (said, name) in [("Polarion", "Open Polarion Web Portal"), ("polarian", "Open Polarion Web Portal"), ("polarion server", "Start Polarion Server"),
+            ("start polarion server", "Start Polarion Server"), ("shutdown polarion server", "Shutdown Polarion Server"), ("eclipse", "Eclipse IDE")] {
+            assert_eq!(pick(&list, said).map(|a| a.0.as_str()), Some(name), "{said}");
+        }
+        assert_eq!(pick(&[list[0].clone()], "polarion"), None);
+        let opener = Opener { apps: Mutex::new(list) };
+        assert!(opener.knows("Polarian from local") && opener.sounds_like("pollven").is_some());
+        for said in ["Polarion from local", "polarion locally", "Polarion on my local machine"] {
+            assert_eq!(without_local(said).to_lowercase(), "polarion", "{said}");
+        }
+        assert_eq!(without_local("Local Disk"), "Local Disk");
+    }
+
+    #[test]
     fn knows_brave_when_it_is_misheard() {
         let mut list = apps();
         let opener = Opener { apps: Mutex::new(list.clone()) };
@@ -495,5 +589,23 @@ mod tests {
         assert!(matches!(opener.find("downloads folder").await, Ok(Target::Path { .. })));
         assert!(opener.find(r"C:\Windows\System32\cmd.exe").await.unwrap_err().contains("program"));
         assert!(opener.find(r"C:\no\such\thing.txt").await.unwrap_err().contains("exist"));
+    }
+
+    /// ULTRON_FIND: what to look for in this PC's own Start menu. Opens nothing.
+    #[tokio::test]
+    #[ignore = "reads this PC's apps and services"]
+    async fn finds_on_this_pc() {
+        let opener = Opener::default();
+        opener.refresh().await;
+        for said in std::env::var("ULTRON_FIND").unwrap().split(',') {
+            let heard = if opener.knows(said) { said.to_string() } else { opener.sounds_like(said).unwrap_or(said.into()) };
+            let target = opener.find(&heard).await;
+            let runs = service_runs(said).await;
+            println!("{said} -> {target:?}, service: {runs:?}");
+            // Of a server that is off this would start it.
+            if runs == Some(true) && let Ok(target) = &target {
+                println!("   {:?}", opener.server(target).await);
+            }
+        }
     }
 }
