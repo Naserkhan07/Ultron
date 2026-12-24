@@ -474,6 +474,56 @@ fn read_again(frame: &Frame, missed: &[Area]) -> Vec<Option<(String, Area)>> {
     none
 }
 
+/// A part of a picture, `scale` times as large and smooth.
+fn enlarged(frame: &Frame, (left, top, w, h): Area, scale: i32) -> Frame {
+    let (width, height) = ((w * scale) as usize, (h * scale) as usize);
+    let at = |x: i32, y: i32| ((y.clamp(0, frame.height as i32 - 1) * frame.width as i32 + x.clamp(0, frame.width as i32 - 1)) * 4) as usize;
+    let mut bgra = Vec::with_capacity(width * height * 4);
+    for y in 0..h * scale {
+        for x in 0..w * scale {
+            let (a, b, right, down) = (left + x / scale, top + y / scale, x % scale, y % scale);
+            let corners = [(at(a, b), (scale - right) * (scale - down)), (at(a + 1, b), right * (scale - down)), (at(a, b + 1), (scale - right) * down), (at(a + 1, b + 1), right * down)];
+            bgra.extend((0..3).map(|c| (corners.iter().map(|(at, part)| i32::from(frame.bgra[at + c]) * part).sum::<i32>() / (scale * scale)) as u8));
+            bgra.push(255);
+        }
+    }
+    Frame { width: width as u32, height: height as u32, bgra }
+}
+
+/// The text of a picture read at twice its size. This finds the small print
+/// the first reading leaves out, but takes longer.
+fn closely(frame: &Frame) -> Vec<Thing> {
+    const SCALE: i32 = 2;
+    /// So that a line on the cut is whole in one of the parts.
+    const SHARED: i32 = 40;
+    let (width, half) = (frame.width as i32, frame.height as i32 / 2);
+    let part = |top: i32, high: i32| -> Vec<Thing> {
+        let large = enlarged(frame, (0, top, width, high), SCALE);
+        phrases(crate::screencheck::read_places(&large).unwrap_or_default())
+            .into_iter()
+            .map(|(name, (x, y, w, h))| Thing { kind: Kind::Text, name, area: (x / SCALE, y / SCALE + top, w / SCALE, h / SCALE), look: Vec::new() })
+            .collect()
+    };
+    std::thread::scope(|s| {
+        let above = s.spawn(|| part(0, (half + SHARED).min(frame.height as i32)));
+        let mut all = part(half, frame.height as i32 - half);
+        all.extend(above.join().unwrap_or_default());
+        all
+    })
+}
+
+/// The small print in a picture taken before, by its place on the screen.
+pub async fn see_closely(shot: &Shot) -> Vec<Thing> {
+    let shot = shot.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut things = closely(&shot.frame);
+        things.iter_mut().for_each(|t| (t.area.0, t.area.1) = (t.area.0 + shot.corner.0, t.area.1 + shot.corner.1));
+        things
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Two texts in one row with hardly a gap that belong together or not: the
 /// box around both, if it is worth reading again.
 fn torn(a: Area, b: Area) -> Option<Area> {
@@ -662,12 +712,15 @@ pub async fn still_there(window: &str, seen: &Thing) -> bool {
         // A lone digit is known by its shape too; the text reader skips it.
         match look.is_empty() {
             true => {
-                let Ok(now) = crate::screencheck::read(&frame, Some(near)) else { return false };
-                let now = now.join(" ").to_lowercase();
-                // Read alone a line may come out a little different.
-                let letters = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
-                let (now, name) = (letters(&now), letters(&name));
-                now.contains(&name) || (now.len() > 3 && name.contains(&now)) || (!now.is_empty() && crate::opener::distance(&now, &name) <= name.len() / 4)
+                let same = |now: Result<Vec<String>, String>| {
+                    let now = now.unwrap_or_default().join(" ").to_lowercase();
+                    // Read alone a line may come out a little different.
+                    let letters = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
+                    let (now, name) = (letters(&now), letters(&name));
+                    now.contains(&name) || (now.len() > 3 && name.contains(&now)) || (!now.is_empty() && crate::opener::distance(&now, &name) <= name.len() / 4)
+                };
+                // Small print can only be read when it is larger.
+                same(crate::screencheck::read(&frame, Some(near))) || same(crate::screencheck::read(&enlarged(&frame, (x, y, w, h), 3), None))
             }
             false => {
                 let Some(((_, _, w, h), drawn)) = ink(&gray(&frame), frame.width as usize, (area.0 - left, area.1 - top, area.2, area.3)) else { return false };
@@ -1038,7 +1091,15 @@ mod tests {
         let id = std::env::var("LOOK_AT").expect("LOOK_AT");
         font();
         let start = std::time::Instant::now();
-        let (frame, corner) = screen::window(&id).unwrap();
+        // A window, or a picture of one.
+        let (frame, corner) = match id.ends_with(".jpg") {
+            true => {
+                let picture = image::open(&id).unwrap().to_rgba8();
+                let (width, height) = picture.dimensions();
+                (Frame { width, height, bgra: picture.pixels().flat_map(|p| [p[2], p[1], p[0], 255]).collect() }, (0, 0))
+            }
+            false => screen::window(&id).unwrap(),
+        };
         let pictured = start.elapsed();
         let start = std::time::Instant::now();
         let found = shapes(&gray(&frame), frame.width as usize);
@@ -1049,6 +1110,12 @@ mod tests {
         for t in &things {
             let (x, y) = t.middle();
             println!("THING {:?} \"{}\" at {},{} size {}x{}", t.kind, t.name, x + corner.0, y + corner.1, t.area.2, t.area.3);
+        }
+        let start = std::time::Instant::now();
+        let small = closely(&frame);
+        println!("TIME closely {:?}", start.elapsed());
+        for t in &small {
+            println!("SMALL \"{}\" at {:?}", t.name, t.middle());
         }
         if let Ok(file) = std::env::var("SHOT") {
             let mut picture = image::RgbImage::from_raw(frame.width, frame.height, frame.bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect()).unwrap();

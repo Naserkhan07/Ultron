@@ -17,6 +17,8 @@ const LONG_MS = 13_000;
 /** Quiet for this long after a whole command: it is carried out at once. */
 const WHOLE_MS = 380;
 const LONGEST_MS = 18_000;
+/** Sound without words for this long is steady noise. */
+const NOISE_MS = 2_500;
 /** When only others have talked for this long, begin anew. */
 const OTHERS_MS = 5_000;
 
@@ -58,8 +60,8 @@ type Read = {
 };
 
 /** Sends the next bit of a sentence and gives what it says so far. */
-async function read(id: string, frames: Float32Array[], end: boolean, pause = false): Promise<Read> {
-  const reply = await fetch(`/api/workspace/hear/${id}?end=${end}&pause=${pause}`, {
+async function read(id: string, frames: Float32Array[], end: boolean, pause = false, talking = false): Promise<Read> {
+  const reply = await fetch(`/api/workspace/hear/${id}?end=${end}&pause=${pause}&talking=${talking}`, {
     method: "POST",
     headers: { "Content-Type": "application/octet-stream" },
     body: packed(frames),
@@ -152,6 +154,8 @@ type Hearing = {
   /** `whole`: a command that needs nothing more. */
   onSentence(text: string, whole: boolean): void;
   onError(error: Error): void;
+  /** Whether Ultron speaks now. Then only short sentences are read, at their end. */
+  talking?(): boolean;
   /** Something else took the microphone. */
   onTaken(): void;
   /**
@@ -226,6 +230,7 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
     const said = sentence!;
     const average = total / said.length;
     const [name, from, before] = [id, sent, sending];
+    const talking = hearing.talking?.() ?? false;
     sentence = undefined;
     // While others talk the next word may follow at once.
     lead = filtered ? said.slice(-LEAD_FRAMES) : [];
@@ -234,7 +239,7 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
     waiting++;
     order = order
       .then(() => before)
-      .then(() => read(name, said.slice(from), true).catch((error) => again(said, error)))
+      .then(() => read(name, said.slice(from), true, false, talking).catch((error) => again(said, error)))
       .then(
         ({ text, mine, whole = false }) => {
           waiting--;
@@ -243,7 +248,8 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
             return;
           }
           // Steady noise, not speech: from now on count it as silence.
-          if (!text) floor = Math.max(floor, Math.min(average, 0.05));
+          // A short word that was not understood is no noise.
+          if (!text && !talking && said.length * FRAME_MS > NOISE_MS) floor = Math.max(floor, Math.min(average, 0.05));
           if (!closed) hearing.onSentence(text, whole);
         },
         (error) => {
@@ -261,7 +267,7 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
     const now = sentence;
     const from = sent;
     sent = now.length;
-    const mine: Promise<unknown> = read(id, now.slice(from), false, pause)
+    const mine: Promise<unknown> = read(id, now.slice(from), false, pause, hearing.talking?.())
       .then(({ text, mine: own, over, whole }) => {
         if (closed || sentence !== now) return;
         filtered = own !== undefined;

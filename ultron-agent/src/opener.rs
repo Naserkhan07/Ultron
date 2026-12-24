@@ -397,6 +397,11 @@ impl Opener {
         link(name).is_some() || self.app(name).is_some() || SITES.iter().any(|(site, ..)| *site == said) || folder(&said).is_some()
     }
 
+    /// Whether an installed app is called this. A folder or a site is not one.
+    pub fn is_app(&self, name: &str) -> bool {
+        self.app(name).is_some()
+    }
+
     /// An installed app that is often heard as this: "brace" is Brave.
     pub fn misheard(&self, heard: &str) -> Option<String> {
         let said = plain(heard);

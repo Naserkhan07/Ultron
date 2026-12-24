@@ -244,6 +244,7 @@ export function VoicePage({
     try {
       ears.current = await openEars({
         pauseMs: 600,
+        talking: () => mouth.busy,
         onStart: () => hold(),
         onOther: () => {
           setIgnored(true);
@@ -262,7 +263,7 @@ export function VoicePage({
       setMicrophone("off");
       flash("error", 2600);
     }
-  }, [flash]);
+  }, [flash, mouth]);
 
   const deafen = useCallback(() => {
     hold();

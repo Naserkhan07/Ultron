@@ -2,6 +2,10 @@
 //! the sounds it was trained on. Hindi is written almost as it is spoken; the
 //! one thing to work out, the unwritten "a", `hinglish` knows already.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 use crate::hinglish::{self, Sound};
 
 /// Numbers up to a hundred have a word of their own each.
@@ -129,6 +133,33 @@ fn latin_word(word: &str) -> String {
     }
 }
 
+/// Hindi for a voice that reads Hindi letters: words typed in Latin letters and
+/// numbers are written as they are spoken. English words stay as they are.
+pub fn written(text: &str) -> String {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+(?:,\d+)*(?:\.\d+)?|[A-Za-z']+|%").unwrap());
+    let text: String = text.chars().map(|c| if ('०'..='९').contains(&c) { char::from(b'0' + (c as u32 - '०' as u32) as u8) } else { c }).collect();
+    let digits = |n: &str| n.chars().filter_map(|d| d.to_digit(10)).map(|d| number(d.into())).collect::<Vec<_>>().join(" ");
+    let said = WORD.replace_all(&text, |m: &regex::Captures| {
+        let word = &m[0];
+        if word == "%" {
+            return " प्रतिशत".to_string();
+        }
+        if !word.starts_with(|c: char| c.is_ascii_digit()) {
+            return hinglish::devanagari(word).unwrap_or(word).to_string();
+        }
+        let (whole, part) = word.split_once('.').unwrap_or((word, ""));
+        // Too long to be an amount: a telephone number.
+        let whole = match whole.replace(',', "") {
+            n if n.len() > 9 || (n.len() > 1 && n.starts_with('0')) => digits(&n),
+            n => n.parse().map(number).unwrap_or(n),
+        };
+        // "5baje" are two words.
+        let after = text[m.get(0).map_or(0, |m| m.end())..].starts_with(char::is_alphabetic);
+        format!("{whole}{}{}", if part.is_empty() { String::new() } else { format!(" दशमलव {}", digits(part)) }, if after { " " } else { "" })
+    });
+    said.into_owned()
+}
+
 /// The sounds of a text, sentence by sentence.
 pub fn sounds(text: &str) -> Vec<Vec<i32>> {
     let mut sentences = vec![String::new()];
@@ -195,6 +226,12 @@ mod tests {
 
     fn said(text: &str) -> String {
         sounds(text).iter().map(|s| s.iter().filter_map(|&c| char::from_u32(c as u32)).collect::<String>()).collect::<Vec<_>>().join(" | ")
+    }
+
+    #[test]
+    fn writes_typed_hindi_in_hindi_letters() {
+        assert_eq!(written("Aapki meeting 5baje hai, kal 1,250 ka bill."), "आपकी मीटिंग पाँच बजे है, कल एक हज़ार दो सौ पचास का bill.");
+        assert_eq!(written("बैटरी 45% है, 2.5 GB"), "बैटरी पैंतालीस प्रतिशत है, दो दशमलव पाँच GB");
     }
 
     #[test]

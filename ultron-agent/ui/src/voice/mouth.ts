@@ -49,14 +49,19 @@ export function createMouth(onChange: (speaking: boolean) => void) {
       const parts: string[] = [];
       for (const sentence of spoken(text).match(/.+?(?:[.!?…।]+(?=\s|$)|.{300}(?=\s)|$)\s*/g) ?? []) {
         const last = parts[parts.length - 1];
-        if (last && last.length + sentence.length < 160) parts[parts.length - 1] = last + sentence;
+        // The very first is heard sooner by itself.
+        const alone = parts.length === 1 && left === 0;
+        if (last && !alone && last.length + sentence.length < 160) parts[parts.length - 1] = last + sentence;
         else parts.push(sentence);
       }
+      const opening = left === 0 && parts[0]?.length > 80 && /^.{20,80}?[,;:](?=\s)/.exec(parts[0]);
+      if (opening) parts.splice(0, 1, opening[0], parts[0].slice(opening[0].length));
       parts.forEach((part) => this.play(part));
     },
     play(words: string) {
       if (!/[\p{L}\p{N}]/u.test(words)) return;
-      context ??= new AudioContext();
+      // Sound is prepared further ahead, so a busy computer does not make it falter.
+      context ??= new AudioContext({ latencyHint: "playback" });
       if (!analyser) {
         analyser = context.createAnalyser();
         analyser.fftSize = 1024;

@@ -40,6 +40,10 @@ const THREADS: i32 = 4;
 const VOICE_STEPS: i32 = 2;
 /// Which of the ten voices in the model speaks: a man.
 const SPEAKER: i32 = 5;
+/// The newer voice: with fewer steps Hindi is hard to understand.
+const BOTH_STEPS: i32 = 4;
+/// More make the newer voice slower, and leave less for everything else.
+const BOTH_THREADS: i32 = 2;
 /// The recogniser is meant for short pieces.
 const PIECE_SECONDS: usize = 20;
 const MAX_SPOKEN: usize = 1_000;
@@ -47,10 +51,18 @@ const MAX_SPOKEN: usize = 1_000;
 const RATE: usize = 16_000;
 /// The longest sentence kept; the interface cuts well before.
 const LONGEST: usize = 60 * RATE;
+/// Seconds of speech that are still read while Ultron itself speaks.
+const WHILE_TALKING: usize = 6;
 /// A sentence nobody added to for this long was given up.
 const FORGOTTEN: Duration = Duration::from_secs(60);
 
 static OWN_NAME: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b[aou]lt?r[aou]n\b").unwrap());
+
+/// "Hey Ultron" said quickly.
+static CALLED: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(?:hail|hell|hey\s*l|hel)[\s-]*tr[aou]n\b").unwrap());
+
+/// A lone "hey" is so short that little of it is understood.
+static HEY: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)^(?:h|hay|heh|he|hey)[\s.,!?]*$").unwrap());
 
 static STOP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(stop|enough|okay|quiet|awake|bas|band|ruko|chup)\b").unwrap());
 
@@ -62,6 +74,8 @@ struct Sentence {
     /// By now somebody else talks; nothing more is added.
     over: bool,
     stream: Option<OnlineStream>,
+    /// How many of the samples the stream has heard.
+    streamed: usize,
     samples: Vec<f32>,
     /// What the English recogniser made of the first so many samples.
     english: (usize, String),
@@ -95,6 +109,40 @@ pub struct Speech {
     voice: OnceLock<Option<OfflineTts>>,
     hindi: OnceLock<Option<OfflineTts>>,
     sentences: Mutex<HashMap<String, (Instant, Arc<Mutex<Sentence>>)>>,
+}
+
+/// The part with the voice, and `before` and `after` seconds around it. The
+/// recogniser finds nothing in a short word with much quiet around it, and the
+/// voice model begins with up to a second of nothing.
+fn trimmed(samples: &[f32], rate: usize, before: f32, after: f32) -> &[f32] {
+    let step = (rate / 50).max(1);
+    let loud: Vec<f32> = samples.chunks(step).map(|c| (c.iter().map(|s| s * s).sum::<f32>() / c.len() as f32).sqrt()).collect();
+    let mut sorted = loud.clone();
+    sorted.sort_by(f32::total_cmp);
+    let (Some(quiet), Some(loudest)) = (sorted.get(sorted.len() / 10), sorted.last()) else { return samples };
+    // In a loud room the quiet is not silent.
+    let voice = (quiet * 2.5).max(loudest * 0.05).min(loudest * 0.25);
+    let (Some(first), Some(last)) = (loud.iter().position(|l| *l > voice), loud.iter().rposition(|l| *l > voice)) else { return samples };
+    let seconds = |s: f32| (s * rate as f32) as usize;
+    &samples[(first * step).saturating_sub(seconds(before))..((last + 1) * step + seconds(after)).min(samples.len())]
+}
+
+/// Samples as a 16-bit WAV file.
+fn wav(samples: &[f32], rate: u32) -> Vec<u8> {
+    let size = samples.len() as u32 * 2;
+    let mut file = Vec::with_capacity(44 + size as usize);
+    file.extend_from_slice(b"RIFF");
+    file.extend_from_slice(&(36 + size).to_le_bytes());
+    file.extend_from_slice(b"WAVEfmt ");
+    file.extend_from_slice(&16u32.to_le_bytes());
+    file.extend_from_slice(&[1, 0, 1, 0]);
+    file.extend_from_slice(&rate.to_le_bytes());
+    file.extend_from_slice(&(rate * 2).to_le_bytes());
+    file.extend_from_slice(&[2, 0, 16, 0]);
+    file.extend_from_slice(b"data");
+    file.extend_from_slice(&size.to_le_bytes());
+    file.extend(samples.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()));
+    file
 }
 
 /// Where to cut long speech: the quietest moment near the end of each piece.
@@ -136,7 +184,7 @@ impl Speech {
     }
 
     pub fn can_speak(&self) -> bool {
-        self.dir.join("tts/vocoder.int8.onnx").is_file()
+        self.dir.join(self.voice_dir()).join("vocoder.int8.onnx").is_file()
     }
 
     fn ears(&self) -> Option<&OfflineRecognizer> {
@@ -170,21 +218,33 @@ impl Speech {
         }).as_ref()
     }
 
+    /// One voice for Hindi and English. Too big for GitHub, so a copy from
+    /// there has the older one, which needs another voice for Hindi.
+    fn speaks_both(&self) -> bool {
+        self.dir.join("tts-3/vector_estimator.int8.onnx").is_file()
+    }
+
+    fn voice_dir(&self) -> &'static str {
+        if self.speaks_both() { "tts-3" } else { "tts" }
+    }
+
     fn voice(&self) -> Option<&OfflineTts> {
         self.voice.get_or_init(|| {
             if !self.can_speak() {
                 return None;
             }
             let mut config = OfflineTtsConfig::default();
-            config.model.num_threads = THREADS;
+            config.model.num_threads = if self.speaks_both() { BOTH_THREADS } else { THREADS };
+            let dir = self.voice_dir();
+            let part = |name: &str| self.file(&format!("{dir}/{name}"));
             let model = &mut config.model.supertonic;
-            model.duration_predictor = self.file("tts/duration_predictor.int8.onnx");
-            model.text_encoder = self.file("tts/text_encoder.int8.onnx");
-            model.vector_estimator = self.file("tts/vector_estimator.int8.onnx");
-            model.vocoder = self.file("tts/vocoder.int8.onnx");
-            model.tts_json = self.file("tts/tts.json");
-            model.unicode_indexer = self.file("tts/unicode_indexer.bin");
-            model.voice_style = self.file("tts/voice.bin");
+            model.duration_predictor = part("duration_predictor.int8.onnx");
+            model.text_encoder = part("text_encoder.int8.onnx");
+            model.vector_estimator = part("vector_estimator.int8.onnx");
+            model.vocoder = part("vocoder.int8.onnx");
+            model.tts_json = part("tts.json");
+            model.unicode_indexer = part("unicode_indexer.bin");
+            model.voice_style = part("voice.bin");
             OfflineTts::create(&config)
         }).as_ref()
     }
@@ -193,7 +253,7 @@ impl Speech {
     /// installed it.
     fn hindi(&self) -> Option<&OfflineTts> {
         self.hindi.get_or_init(|| {
-            if !self.dir.join("tts-hi/hi_IN-rohan-medium.onnx").is_file() {
+            if self.speaks_both() || !self.dir.join("tts-hi/hi_IN-rohan-medium.onnx").is_file() {
                 return None;
             }
             let mut config = OfflineTtsConfig::default();
@@ -226,6 +286,7 @@ impl Speech {
         let ears = self.ears().ok_or("speech to text is not installed")?;
         let words: Vec<String> = pieces(samples, rate as usize)
             .into_iter()
+            .map(|piece| trimmed(piece, rate as usize, 0.1, 0.1))
             .filter(|piece| !piece.is_empty())
             .filter_map(|piece| {
                 let stream = ears.create_stream();
@@ -235,12 +296,16 @@ impl Speech {
             })
             .filter(|text| !text.is_empty())
             .collect();
-        Ok(OWN_NAME.replace_all(&words.join(" "), "Ultron").into_owned())
+        let words = words.join(" ");
+        if HEY.is_match(&words) {
+            return Ok("Hey.".into());
+        }
+        Ok(OWN_NAME.replace_all(&CALLED.replace_all(&words, "Hey Ultron"), "Ultron").into_owned())
     }
 
     /// The next bit of a sentence that is being spoken, and what it says so
     /// far. At its end the last word is spoken for good and it is forgotten.
-    fn hear(&self, id: &str, sound: &[f32], now: Now, check: &dyn Fn(&str) -> Mending) -> Result<Said, &'static str> {
+    fn hear(&self, id: &str, sound: &[f32], now: Now, talking: bool, check: &dyn Fn(&str) -> Mending) -> Result<Said, &'static str> {
         let end = now == Now::End;
         let sentence = {
             let mut all = self.sentences.lock().unwrap();
@@ -260,41 +325,39 @@ impl Speech {
         }
         if !self.one_voice.is_on() {
             sentence.samples.extend_from_slice(sound);
-            return self.words(sentence, sound, now, check).map(|(text, whole)| Said { text, mine: None, whole });
+            return self.words(sentence, now, talking, check).map(|(text, whole)| Said { text, mine: None, whole });
         }
-        // What the recogniser has not heard yet.
-        let mut news = Vec::new();
         if !sentence.over {
             sentence.samples.extend_from_slice(sound);
             if sentence.mine {
-                news.extend_from_slice(sound);
                 if !end && self.one_voice.is_others_turn(&sentence.samples) {
                     sentence.over = true;
                     // Most of what was heard lately is already theirs.
                     sentence.samples.truncate(sentence.samples.len() - RATE);
-                    news.clear();
                 }
             } else if self.one_voice.is_mine(&sentence.samples) {
                 sentence.mine = true;
-                news.clone_from(&sentence.samples);
             }
         }
         // Somebody talked over the user, or it is not the user at all.
         if end && !self.one_voice.is_mine(&sentence.samples) && let Some(kept) = self.one_voice.without_others(&sentence.samples) {
-            news.clone_from(&kept);
             *sentence = Sentence { mine: true, over: sentence.over, samples: kept, ..Sentence::default() };
         }
         let mine = Some((sentence.mine, sentence.over));
         if !sentence.mine {
             return Ok(Said { mine, ..Said::default() });
         }
-        self.words(sentence, &news, now, check).map(|(text, whole)| Said { text, mine, whole })
+        self.words(sentence, now, talking, check).map(|(text, whole)| Said { text, mine, whole })
     }
 
-    /// The words of a sentence whose next bit is `sound`, and whether they are
-    /// a whole command.
-    fn words(&self, sentence: &mut Sentence, sound: &[f32], now: Now, check: &dyn Fn(&str) -> Mending) -> Result<(String, bool), &'static str> {
+    /// The words of a sentence, and whether they are a whole command. While
+    /// Ultron is `talking` it is read only when it has ended and is short:
+    /// reading takes as much of the processor as speaking, which would falter.
+    fn words(&self, sentence: &mut Sentence, now: Now, talking: bool, check: &dyn Fn(&str) -> Mending) -> Result<(String, bool), &'static str> {
         let end = now == Now::End;
+        if talking && (now == Now::Going || sentence.samples.len() > RATE * WHILE_TALKING) {
+            return Ok((String::new(), false));
+        }
         // Something to open that nobody knows may be half a name.
         let whole = |text: &str| check(text) == Mending::Fine && read_all(text).is_some();
         let mut hindi = None;
@@ -313,7 +376,12 @@ impl Speech {
                 }
                 stream_text(live, stream)
             };
-            stream.accept_waveform(RATE as i32, sound);
+            // All it has not heard yet.
+            let news = &sentence.samples[sentence.streamed.min(sentence.samples.len())..];
+            if !news.is_empty() {
+                stream.accept_waveform(RATE as i32, news);
+            }
+            sentence.streamed = sentence.samples.len();
             let mut text = read();
             // The last words come out only when more sound follows them.
             if end && hinglish::leaning(&text) >= 0 {
@@ -329,8 +397,9 @@ impl Speech {
             return Ok((text, whole));
         }
         // Less than a second gives wild guesses, and once a second is enough.
+        // All of it is read each time, so a long one is read less often.
         let (read_to, ref known) = sentence.english;
-        if now == Now::Going && sentence.samples.len() < read_to + RATE * 9 / 10 {
+        if now == Now::Going && sentence.samples.len() < read_to + (RATE * 9 / 10).max(sentence.samples.len() / 4) {
             return Ok((known.clone(), false));
         }
         sentence.english = (sentence.samples.len(), self.english(&sentence.samples, RATE as i32)?);
@@ -376,16 +445,27 @@ impl Speech {
             if !sounds.is_empty() {
                 let settings = GenerationConfig { phoneme_codepoints: Some(sounds), ..Default::default() };
                 let audio = voice.generate_with_config("", &settings, None::<fn(&[f32], f32) -> bool>).ok_or("that could not be spoken")?;
-                return audio.save(&file.to_string_lossy()).then_some(()).ok_or("could not write the audio");
+                return save(&audio, file);
             }
         }
         let voice = self.voice().ok_or("text to speech is not installed")?;
-        let settings = GenerationConfig { num_steps: VOICE_STEPS, sid: SPEAKER, ..Default::default() };
+        let both = self.speaks_both();
+        let hindi = both && hinglish::is_hindi(text);
+        let text = if hindi { crate::hindi::written(text) } else { text.to_string() };
+        let extra = both.then(|| std::collections::HashMap::from([("lang".to_string(), json!(if hindi { "hi" } else { "en" }))]));
+        let steps = if both { BOTH_STEPS } else { VOICE_STEPS };
+        let settings = GenerationConfig { num_steps: steps, sid: SPEAKER, extra, ..Default::default() };
         let audio = voice
-            .generate_with_config(text, &settings, None::<fn(&[f32], f32) -> bool>)
+            .generate_with_config(&text, &settings, None::<fn(&[f32], f32) -> bool>)
             .ok_or("that could not be spoken")?;
-        audio.save(&file.to_string_lossy()).then_some(()).ok_or("could not write the audio")
+        save(&audio, file)
     }
+}
+
+/// Without the silence around it, so that sentences follow each other closely.
+fn save(audio: &sherpa_onnx::GeneratedAudio, file: &Path) -> Result<(), &'static str> {
+    let rate = audio.sample_rate().max(1) as u32;
+    std::fs::write(file, wav(trimmed(audio.samples(), rate as usize, 0.04, 0.16), rate)).map_err(|_| "could not write the audio")
 }
 
 fn stream_text(live: &OnlineRecognizer, stream: &OnlineStream) -> String {
@@ -399,6 +479,9 @@ struct Heard {
     /// The user has paused: read all of it now, to see if it is a whole command.
     #[serde(default)]
     pause: bool,
+    /// Ultron is speaking meanwhile.
+    #[serde(default)]
+    talking: bool,
 }
 
 /// A sentence in bits, while it is spoken: 16-bit samples, 16,000 a second.
@@ -409,7 +492,7 @@ async fn hear(state: AppState, Address(id): Address<String>, Query(heard): Query
     let own_voice = app.notices.speaking();
     let text = tokio::task::spawn_blocking(move || {
         let opener = &app.pilot.opener;
-        app.speech.hear(&id, &samples, now, &|text| mend(text, &|name| opener.knows(name), &|name| opener.sounds_like(name)))
+        app.speech.hear(&id, &samples, now, heard.talking || own_voice, &|text| mend(text, &|name| opener.knows(name), &|name| opener.sounds_like(name)))
     })
     .await;
     let text = text.unwrap_or(Err("the recording could not be read")).map(|mut said| {
@@ -532,6 +615,20 @@ mod tests {
         assert!((1_700..1_800).contains(&found[0].len()), "{}", found[0].len());
     }
 
+    #[test]
+    fn keeps_the_voice_and_little_of_the_quiet() {
+        // Half a second of voice in three seconds of faint noise.
+        let noise = |i: usize| if i % 2 == 0 { 0.002 } else { -0.002 };
+        let sound: Vec<f32> = (0..300).map(|i| if (100..150).contains(&i) { 0.3 } else { noise(i) }).collect();
+        let kept = trimmed(&sound, 100, 0.1, 0.2);
+        assert_eq!(kept.len(), 10 + 50 + 20);
+        assert_eq!(kept[10], 0.3);
+        assert_eq!(trimmed(&[], 100, 0.1, 0.1).len(), 0);
+        assert_eq!(trimmed(&[0.0; 50], 100, 0.1, 0.1).len(), 50);
+        assert_eq!(wav(&kept[..4], 44_100).len(), 44 + 8);
+        assert_eq!(OWN_NAME.replace_all(&CALLED.replace_all("Hail trun, open it", "Hey Ultron"), "Ultron"), "Hey Ultron, open it");
+    }
+
     /// How high each voice of the model speaks, to tell the men from the women.
     #[test]
     #[ignore]
@@ -551,6 +648,25 @@ mod tests {
         }
     }
 
+    /// How long the voice takes for short and long sentences:
+    /// `cargo test times_the_voice -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn times_the_voice() {
+        let speech = Speech::new("models".into(), PathBuf::new());
+        let file = std::env::temp_dir().join(format!("ultron-time-{}.wav", std::process::id()));
+        speech.say("Hello.", &file).unwrap();
+        let mut told = Vec::new();
+        for text in ["Opened Chrome.", "Maine Chrome khol diya hai.", "The battery is at 96 percent and plugged in, so you can work for a long time.", "कल सुबह नौ बजे मैं आपको मीटिंग के बारे में याद दिला दूँगा।"] {
+            let begun = Instant::now();
+            speech.say(text, &file).unwrap();
+            let took = begun.elapsed().as_secs_f32();
+            let wave = Wave::read(&file.to_string_lossy()).unwrap();
+            told.push(format!("{took:.2}/{:.1}", wave.samples().len() as f32 / wave.sample_rate() as f32));
+        }
+        println!("seconds needed/spoken: {}", told.join("  "));
+    }
+
     /// The Hindi voice speaks, and the recogniser says what it understood:
     /// `cargo test speaks_hindi -- --ignored --nocapture`
     #[test]
@@ -559,8 +675,8 @@ mod tests {
         let speech = Speech::new("models".into(), PathBuf::new());
         let live = speech.live().unwrap();
         for text in ["नमस्ते, मैं अल्ट्रॉन हूँ। आज मौसम बहुत अच्छा है।", "कल सुबह नौ बजे मैं आपको मीटिंग के बारे में याद दिला दूँगा।", "Maine Chrome khol diya hai.",
-            "आपके लैपटॉप की बैटरी 45 प्रतिशत है और चार्ज नहीं हो रही है।", "दरवाज़ा बंद करो और गाना चलाओ।", "ठीक है, फ़ाइल भेज दी गई है।", "Aapki do meeting hain, pehli 11 baje."] {
-            let file = std::env::temp_dir().join("ultron-hindi.wav");
+            "आपके लैपटॉप की बैटरी 45 प्रतिशत है और चार्ज नहीं हो रही है।", "दरवाज़ा बंद करो और गाना चलाओ।", "ठीक है, फ़ाइल भेज दी गई है।", "Aapki do meeting hain, pehli 11 baje.", "Maine Notepad band kar diya hai.", "I opened the calculator for you. The battery is at 96 percent."] {
+            let file = std::env::temp_dir().join(format!("ultron-hindi-{}.wav", std::process::id()));
             let begun = Instant::now();
             speech.say(text, &file).unwrap();
             let took = begun.elapsed().as_secs_f32();
@@ -571,6 +687,9 @@ mod tests {
             stream.input_finished();
             while live.is_ready(&stream) {
                 live.decode(&stream);
+            }
+            if !hinglish::is_hindi(text) {
+                println!("  english: {}", speech.english(wave.samples(), wave.sample_rate()).unwrap());
             }
             println!("{text}\n  heard: {}  ({took:.2}s for {:.1}s)", stream_text(live, &stream), wave.samples().len() as f32 / wave.sample_rate() as f32);
         }
@@ -594,11 +713,11 @@ mod tests {
             let (mut behind, mut live) = (0.0f32, Vec::new());
             for bit in sound.chunks(RATE / 3) {
                 let begun = Instant::now();
-                live.push(speech.hear("a", bit, Now::Going, &|_| Mending::Fine).unwrap().text);
+                live.push(speech.hear("a", bit, Now::Going, false, &|_| Mending::Fine).unwrap().text);
                 behind = (behind + begun.elapsed().as_secs_f32() - bit.len() as f32 / RATE as f32).max(0.0);
             }
             let begun = Instant::now();
-            let said = speech.hear("a", &[], Now::End, &|_| Mending::Fine).unwrap();
+            let said = speech.hear("a", &[], Now::End, false, &|_| Mending::Fine).unwrap();
             let text = format!("{} {:?}", said.text, said.mine);
             live.dedup();
             println!("{}: {text}\n    after the pause {:.2}s; live: {}", file.file_stem().unwrap().to_string_lossy(), behind + begun.elapsed().as_secs_f32(), live.join(" > "));

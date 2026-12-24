@@ -102,7 +102,7 @@ Switch it on in the settings and call it by name from any app. The microphone st
 
 **Hindi and Hinglish**
 
-"Chrome kholo", "brightness kam karo", "kal subah 9 baje yaad dila dena". With the optional [Hindi voice](ultron-agent/README.md#voice) it answers aloud in Hindi too. To speak Hindi yourself, add the [bigger recogniser](GUIDE.md#better-speech-recognition).
+"Chrome kholo", "brightness kam karo", "kal subah 9 baje yaad dila dena". With the optional [newer voice](ultron-agent/README.md#voice) it answers aloud in all of them, in one and the same voice. To speak Hindi yourself, add the [bigger recogniser](GUIDE.md#better-speech-recognition).
 
 </td>
 </tr>
@@ -370,7 +370,7 @@ fixing common problems.
 ## 🚧 Limits
 
 - Windows only. Speech recognition understands English; for Hindi and Hinglish install the bigger recogniser from the
-  [guide](GUIDE.md#better-speech-recognition). Its Hindi voice is a separate small download, see [Voice](ultron-agent/README.md#voice).
+  [guide](GUIDE.md#better-speech-recognition). To answer aloud in Hindi it needs the newer voice, a separate download, see [Voice](ultron-agent/README.md#voice).
 - Other people or a TV near the microphone are picked up too, unless you teach Ultron your voice, see the
   [guide](GUIDE.md#only-your-voice). It ignores others who talk alone; when somebody talks over you it can still mix up words.
 - Small free models sometimes misuse tools or get things wrong, and their drawings are often clumsy. Check what matters.

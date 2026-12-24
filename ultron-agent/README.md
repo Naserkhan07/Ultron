@@ -204,10 +204,10 @@ Both run on this computer; no audio is sent anywhere.
   Moonshine tiny (English), in `models/stt`.
 - **Speaker button under a reply:** reads it aloud; press again to stop. Uses
   Supertonic, in `models/tts`.
-- **Hindi voice (optional):** download
-  [vits-piper-hi_IN-rohan-medium-int8.tar.bz2](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/vits-piper-hi_IN-rohan-medium-int8.tar.bz2)
-  (21 MB) and put `hi_IN-rohan-medium.onnx` and `tokens.txt` into `models/tts-hi`.
-  Hindi answers use it from the next start. See the `MODEL_CARD` in the archive for its licence.
+- **One voice for Hindi, Hinglish and English (optional):** download
+  [sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/sherpa-onnx-supertonic-3-tts-int8-2026-05-11.tar.bz2)
+  (129 MB) and put the files of the folder in it into `models/tts-3`. Ultron
+  uses it from the next start. Its licence is in the archive.
 - Timed on an Intel i5-8350U: 3.8 s of speech typed in 0.2 s, and a two
   sentence reply spoken in about 1 s. The models load in the background at
   start, which takes a few seconds.

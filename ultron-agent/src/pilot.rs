@@ -631,6 +631,9 @@ impl Pilot {
             .iter()
             .filter(usable)
             .find(|w| w.front)
+            // They come from the top down. A small meeting window is always on
+            // top, but the user looks at what is below it.
+            .or_else(|| windows.iter().filter(usable).find(|w| !winctl::floats(&w.id)))
             .or_else(|| windows.iter().filter(usable).find(|w| last.as_ref().is_some_and(|l| l.id == w.id)))
             .or_else(|| windows.iter().find(usable))
             .cloned()
@@ -1306,7 +1309,20 @@ impl Pilot {
                 break;
             }
         }
-        let found = meant(&elements, window, what)?;
+        let mut found = meant(&elements, window, what);
+        // Perhaps it is in small print.
+        if found.is_none() && let Some(shot) = &shot {
+            elements.extend(finder::see_closely(shot).await.into_iter().map(|t| Element {
+                handle: String::new(),
+                role: "text".into(),
+                name: t.name.clone(),
+                secret: false,
+                middle: Some(t.middle()),
+                seen: Some(t),
+            }));
+            found = meant(&elements, window, what);
+        }
+        let found = found?;
         *self.screen.lock().unwrap() = Screen { window: Some(window.clone()), elements: elements.clone(), field: String::new(), shot, edges };
         Some(match found {
             Meant::One(at, _) => Ok(elements.swap_remove(at)),
@@ -1468,7 +1484,7 @@ impl Pilot {
                 let found = self.spoken(desktop, &window, &what).await;
                 // "Click on Brave" with no Brave in sight: the app is meant.
                 let what = if found.is_none() { self.opener.misheard(&what).unwrap_or(what) } else { what };
-                if found.is_none() && how != Click::Right && self.opener.knows(&what) {
+                if found.is_none() && how != Click::Right && self.opener.is_app(&what) {
                     let target = self.opener.find(&what).await.ok()?;
                     let result = self.open(desktop, &target).await.and_then(|w| opened(&target, w));
                     return Some((OPEN, json!({"what": target.name()}), result));

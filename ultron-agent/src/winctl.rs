@@ -59,6 +59,12 @@ pub fn state(id: &str) -> Option<(bool, [i32; 4])> {
     native::state(id)
 }
 
+/// Whether a window always stays above the others, like the small one of a
+/// meeting: it is on top without being what the user works in.
+pub fn floats(id: &str) -> bool {
+    native::floats(id)
+}
+
 /// Whether the pen changes direction clearly at `b`.
 fn turns(a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> bool {
     let angle = |p: (i32, i32), q: (i32, i32)| f64::from(q.1 - p.1).atan2(f64::from(q.0 - p.0));
@@ -205,6 +211,11 @@ mod native {
         let mut at = windows::Win32::Foundation::RECT::default();
         unsafe { GetWindowRect(hwnd, &mut at) }.ok()?;
         Some((unsafe { GetForegroundWindow() } == hwnd, [at.left, at.top, at.right, at.bottom]))
+    }
+
+    pub fn floats(id: &str) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, WS_EX_TOPMOST};
+        handle(id).is_ok_and(|hwnd| unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0)
     }
 
     pub fn mouse_at() -> Option<((i32, i32), (i32, i32))> {
@@ -446,6 +457,10 @@ mod native {
         false
     }
     pub fn mouse_rests() {}
+    pub fn floats(_: &str) -> bool {
+        false
+    }
+
     pub fn state(_: &str) -> Option<(bool, [i32; 4])> {
         None
     }
