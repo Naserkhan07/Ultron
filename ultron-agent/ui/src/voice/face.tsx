@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { createVisi } from "visi-react";
 import { cn } from "@/lib/utils";
+import { isCompanion } from "../desktop-window";
 import { mountFace, type FaceCanvas } from "./face-canvas";
 import { voiceLevel } from "./mouth";
+
+/** The floating face is drawn this much later than its page is there. */
+const FIRST_MS = 200;
 
 export type FaceState = "idle" | "wake" | "listen" | "think" | "tool" | "look" | "speak" | "success" | "error" | "ask";
 
@@ -29,16 +33,25 @@ export function Face({
   const drawn = useRef<FaceCanvas | undefined>(undefined);
   const tell = useRef(onDrawn);
   tell.current = onDrawn;
+  const latest = useRef({ state, lookAt });
+  latest.current = { state, lookAt };
   const [plain, setPlain] = useState(false);
 
   useEffect(() => {
     const picture = canvas.current!;
-    try {
-      drawn.current = mountFace(picture, visi, () => tell.current?.(picture));
-    } catch {
-      setPlain(true);
-    }
+    // The first time on a PC the graphics card needs some seconds to get ready,
+    // and nothing else happens then. What was said is sent before that.
+    const timer = setTimeout(() => {
+      try {
+        drawn.current = mountFace(picture, visi, () => tell.current?.(picture));
+        drawn.current.show(latest.current.state);
+        drawn.current.update({ target: latest.current.lookAt ?? null });
+      } catch {
+        setPlain(true);
+      }
+    }, isCompanion ? FIRST_MS : 0);
     return () => {
+      clearTimeout(timer);
       drawn.current?.destroy();
       drawn.current = undefined;
     };

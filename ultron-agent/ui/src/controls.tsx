@@ -6,6 +6,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
 import { api } from "./api";
+import { setWakeWord, wakeWordOn } from "./voice/wake";
 
 type Thinking = { feature: boolean; on: boolean };
 const NO_THINKING: Thinking = { feature: false, on: false };
@@ -156,6 +157,129 @@ function FreeAccounts() {
   );
 }
 
+/** Off until the user wants it: the microphone is open all the time then. */
+function WakeWord() {
+  const [on, setOn] = useState(wakeWordOn);
+  return (
+    <label className="flex cursor-pointer items-start justify-between gap-4 border-t pt-3">
+      <span>
+        “Hey Ultron”
+        <span className="text-muted-foreground mt-0.5 block text-xs leading-relaxed">
+          Say it from any app and Ultron comes, as long as it is running, also minimized. The microphone stays on for this; it is
+          listened to on this PC only.
+        </span>
+      </span>
+      <Switch
+        checked={on}
+        onCheckedChange={(next) => {
+          setOn(next);
+          setWakeWord(next);
+        }}
+        aria-label="Hey Ultron"
+      />
+    </label>
+  );
+}
+
+type PhoneState = { ready: boolean; on: boolean; bot: string; paired: boolean; name: string; code: string | null; problem: string | null };
+
+/** Ultron on the phone, through the user's own Telegram bot. */
+function Phone() {
+  const [phone, setPhone] = useState<PhoneState>();
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => void api<PhoneState>("/phone").then(setPhone, () => {}), []);
+  useEffect(load, [load]);
+  // Until the code was sent from the phone.
+  const pairing = phone?.on && !phone.paired;
+  useEffect(() => {
+    if (!pairing) return;
+    const timer = setInterval(load, 2000);
+    return () => clearInterval(timer);
+  }, [pairing, load]);
+  if (!phone) return null;
+
+  const change = async (method: string, body?: unknown) => {
+    setBusy(true);
+    try {
+      setPhone(await api<PhoneState>("/phone", method, body));
+      setToken("");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const link = "text-muted-foreground hover:text-foreground cursor-pointer text-xs underline underline-offset-2 transition-colors";
+
+  return (
+    <section className="border-t pt-3">
+      <div className="flex items-start justify-between gap-4">
+        <span>
+          Phone (Telegram)
+          <span className="text-muted-foreground mt-0.5 block text-xs leading-relaxed">
+            Give Ultron commands from your phone. Your messages, its answers and your reminders pass through Telegram, and whoever has
+            the paired account can control this PC.
+          </span>
+        </span>
+        {phone.ready ? <Switch checked={phone.on} disabled={busy} onCheckedChange={(on) => void change("PUT", { on })} aria-label="Phone" /> : null}
+      </div>
+      {!phone.ready ? (
+        <form
+          className="mt-2 flex flex-col gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (token.trim() && !busy) void change("PUT", { token });
+          }}
+        >
+          <p className="text-muted-foreground text-xs leading-relaxed">
+            In Telegram, write to <b>@BotFather</b>, send <b>/newbot</b> and choose a name. It gives you a token. Paste it here:
+          </p>
+          <div className="flex gap-2">
+            <input
+              type="password"
+              autoComplete="off"
+              value={token}
+              onChange={(event) => setToken(event.target.value)}
+              placeholder="Bot token"
+              aria-label="Telegram bot token"
+              className="border-foreground/15 focus-visible:border-foreground/40 rounded-control h-8 min-w-0 flex-1 border bg-transparent px-2 text-[13px] outline-none"
+            />
+            <Button type="submit" size="sm" disabled={busy || !token.trim()}>
+              {busy ? "Checking…" : "Connect"}
+            </Button>
+          </div>
+        </form>
+      ) : (
+        <div className="mt-2 text-xs leading-relaxed">
+          {phone.paired ? (
+            <p>
+              Connected to {phone.name} through @{phone.bot}. Nobody else is answered.
+            </p>
+          ) : phone.on && phone.code ? (
+            <p>
+              Open <b>@{phone.bot}</b> in Telegram on your phone and send it this code: <b className="font-mono text-sm">{phone.code}</b>
+            </p>
+          ) : phone.on ? (
+            <p>The code has run out.</p>
+          ) : null}
+          {phone.problem ? <p className="text-destructive">{phone.problem}</p> : null}
+          <div className="mt-1 flex gap-3">
+            {phone.on ? (
+              <button type="button" className={link} onClick={() => void change("PUT", { pair: true })}>
+                {phone.paired ? "Connect another phone" : "New code"}
+              </button>
+            ) : null}
+            <button type="button" className={link} onClick={() => void change("DELETE")}>
+              Remove
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function Settings() {
   const { thinking, change } = useContext(ThinkingContext);
   return (
@@ -183,6 +307,8 @@ export function Settings() {
           </span>
           <Switch checked={thinking.feature} onCheckedChange={(feature) => change({ feature })} aria-label="Thinking button" />
         </label>
+        <WakeWord />
+        <Phone />
         <FreeAccounts />
       </PopoverContent>
     </Popover>

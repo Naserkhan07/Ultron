@@ -329,6 +329,16 @@ impl Cron {
         Ok(())
     }
 
+    /// Takes away one of Ultron's own for good, with its history.
+    pub fn forget(&self, id: &str) -> Result<(), String> {
+        let mut saved = self.saved.lock().unwrap();
+        saved.jobs.shift_remove(id);
+        saved.history.remove(id);
+        self.save(&saved)?;
+        self.due.lock().unwrap().remove(id);
+        Ok(())
+    }
+
     pub fn history(&self, id: &str) -> Vec<Value> {
         self.saved.lock().unwrap().history.get(id).cloned().unwrap_or_default()
     }
@@ -393,6 +403,11 @@ impl Cron {
     }
 }
 
+/// When a job runs next.
+pub fn next_run(job: &Value) -> Option<DateTime<Utc>> {
+    Schedule::parse(&job["schedule"]).ok()?.next(Utc::now())
+}
+
 /// Watch the clock for as long as the app runs.
 pub fn start(app: Arc<App>) {
     tokio::spawn(async move {
@@ -419,6 +434,7 @@ pub fn run(app: Arc<App>, job: Value, trigger: &'static str) {
         app.cron.record(&id, trigger, "skipped", Some("The previous run is still going"));
         return;
     }
+    let once = job["meta"]["kind"].is_string() && job["schedule"]["type"] == "once" && trigger == "scheduled";
     tokio::spawn(async move {
         // A task of its own, so that a crash is recorded like any failure.
         let worker = app.clone();
@@ -428,6 +444,10 @@ pub fn run(app: Arc<App>, job: Value, trigger: &'static str) {
         app.cron.running.lock().unwrap().remove(&id);
         let status = if outcome.is_ok() { "success" } else { "error" };
         app.cron.record(&id, trigger, status, outcome.err().as_deref());
+        // A reminder that was told is over.
+        if once {
+            let _ = app.cron.forget(&id);
+        }
     });
 }
 
@@ -456,7 +476,18 @@ async fn execute(app: &Arc<App>, job: &Value) -> Result<(), String> {
     };
 
     if job["task_type"] == "text" {
-        let text = job["text"].as_str().unwrap_or_default().trim();
+        let kind = job["meta"]["kind"].as_str().and_then(crate::planner::Kind::of);
+        let mut text = job["text"].as_str().unwrap_or_default().trim().to_string();
+        if kind == Some(crate::planner::Kind::Briefing) {
+            text = crate::briefing::compose(app).await;
+        }
+        let late = job["schedule"]["run_at"].as_str().and_then(|t| moment(t, Tz::UTC)).is_some_and(|at| Utc::now() - at > TimeDelta::minutes(5));
+        if kind == Some(crate::planner::Kind::Reminder) && late && job["schedule"]["type"] == "once" {
+            text = format!("You missed this while the PC was off: {text}");
+        }
+        if let Some(kind) = kind {
+            crate::notices::tell(app, kind, &text);
+        }
         let mut store = app.store.lock().unwrap();
         let chat = store.get_mut(&chat_id).ok_or("the chat was deleted")?;
         chat.messages.push(json!({

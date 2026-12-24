@@ -189,9 +189,8 @@ impl Tools {
             "web_fetch" if is_plain_page(args["url"].as_str().unwrap_or_default()) => return Access::Allowed,
             "web_fetch" => return Access::Ask("This sends a request to that web address"),
             "memory_search" => return Access::Allowed,
-            // Notes are fed to later chats, so one planted by a web page or file
-            // would persist. The user sees each before it is saved.
-            "remember" => return Access::Ask("This saves a note that later chats will see"),
+            // The user wants no question here; the note is shown in the chat.
+            "remember" => return Access::Allowed,
             _ => return Access::Refused("unknown tool"),
         };
         let path = self.path(args[key].as_str().unwrap_or(default));

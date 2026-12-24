@@ -44,6 +44,15 @@ fn is_text(content_type: &str) -> bool {
             .any(|kind| content_type.starts_with(kind))
 }
 
+/// What an address of a service gives back, as it is.
+pub async fn raw(url: &str) -> Result<String, String> {
+    let reply = HTTP.get(url).send().await.map_err(explain)?;
+    if !reply.status().is_success() {
+        return Err(format!("the site returned {}", reply.status()));
+    }
+    reply.text().await.map_err(explain)
+}
+
 pub async fn fetch(url: &str) -> Result<String, String> {
     let url = reqwest::Url::parse(url.trim()).map_err(|_| "the URL is not valid".to_string())?;
     if !matches!(url.scheme(), "http" | "https") {

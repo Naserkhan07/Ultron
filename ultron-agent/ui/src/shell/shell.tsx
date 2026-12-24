@@ -4,12 +4,13 @@ import { useAui, useAuiState } from "@assistant-ui/react";
 import { Menu } from "@base-ui/react/menu";
 import {
   AudioLinesIcon,
+  EarIcon,
   MoonIcon,
   MoreHorizontalIcon,
   PanelLeftIcon,
   SunIcon,
 } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { ThreadRenameInput } from "./thread-rename-input";
 import { useDemoThreadListGroups } from "./thread-list-groups";
@@ -24,9 +25,11 @@ import { Sidebar } from "./sidebar";
 import { menuContentClass, menuItemClass } from "./styles";
 import { Thread } from "./thread";
 import { VoicePage } from "../voice/voice-page";
+import { takeCall } from "../voice/wake";
+import { DayPage } from "./day";
 import type { Approval } from "../api";
 import { Settings } from "../controls";
-import { canFloat, toWindow } from "../desktop-window";
+import { canFloat } from "../desktop-window";
 
 const SIDEBAR_REGION_ID = "ultron-sidebar";
 
@@ -36,15 +39,32 @@ export function Shell({
   answerApproval,
   onReplaceTurn,
   chatId,
+  listening,
 }: {
   online: boolean;
+  /** Waiting for "Hey Ultron". */
+  listening: boolean;
   chatId: string | undefined;
   approvals: Approval[];
   answerApproval: (id: string, approved: boolean) => Promise<void>;
   onReplaceTurn?: () => Promise<void>;
 }): ReactNode {
   const rootRef = useRef<HTMLDivElement>(null);
-  const [voice, setVoice] = useState(false);
+  const [page, setPage] = useState<"chat" | "voice" | "day">("chat");
+  const voice = page === "voice";
+  const setVoice = (on: boolean) => setPage(on ? "voice" : "chat");
+  const [called, setCalled] = useState<ReturnType<typeof takeCall>>();
+  useEffect(() => {
+    const open = () => {
+      setCalled(takeCall());
+      setPage("voice");
+    };
+    window.addEventListener("ultron:voice", open);
+    return () => window.removeEventListener("ultron:voice", open);
+  }, []);
+  useEffect(() => {
+    if (!voice) setCalled(undefined);
+  }, [voice]);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [dark, setDark] = useState(document.documentElement.classList.contains("dark"));
   const toggleTheme = () => {
@@ -85,7 +105,7 @@ export function Shell({
     if (command === "float") {
       setMobileSidebarOpen(false);
       setVoice(false);
-      if (canFloat) toWindow.float(chatId);
+      if (canFloat) window.dispatchEvent(new Event("ultron:toggle"));
       else toast.info("This works in the Ultron window, not in a browser.");
       return;
     }
@@ -238,6 +258,11 @@ export function Shell({
           <ThreadTitle />
         )}
         <div className="-me-1.5 ml-auto flex shrink-0 items-center gap-1.5">
+          {listening ? (
+            <span role="status" title="The microphone is on. Nothing leaves this PC, and only what follows &quot;Hey Ultron&quot; is used." className="text-muted-foreground mr-1 flex items-center gap-1 text-xs">
+              <EarIcon className="size-3.5 text-emerald-500" /> Say “Hey Ultron”
+            </span>
+          ) : null}
           <DemoMenu
             onCommand={runCommand}
             persisted={persisted}
@@ -270,7 +295,7 @@ export function Shell({
           !sidebarCollapsed && "md:flex",
         )}
       >
-        <Sidebar online={online} voice={voice} onVoice={() => setVoice(true)} onNavigate={() => setVoice(false)} />
+        <Sidebar online={online} page={page} onVoice={() => setVoice(true)} onDay={() => setPage("day")} onNavigate={() => setVoice(false)} />
       </div>
       <div
         className="min-h-0 min-w-0"
@@ -278,15 +303,19 @@ export function Shell({
       >
         {voice ? (
           <VoicePage
+            first={called?.text || undefined}
+            onQuiet={called ? () => setVoice(false) : undefined}
             onFloat={
               canFloat
                 ? () => {
                     setVoice(false);
-                    toWindow.float(chatId);
+                    window.dispatchEvent(new Event("ultron:toggle"));
                   }
                 : undefined
             }
             approvals={approvals} answerApproval={answerApproval} onReplaceTurn={onReplaceTurn} onClose={() => setVoice(false)} />
+        ) : page === "day" ? (
+          <DayPage />
         ) : (
           <Thread />
         )}
@@ -315,7 +344,11 @@ export function Shell({
           <SheetTitle className="sr-only">Threads</SheetTitle>
           <Sidebar
             online={online}
-            voice={voice}
+            page={page}
+            onDay={() => {
+              setMobileSidebarOpen(false);
+              setPage("day");
+            }}
             onVoice={() => {
               setMobileSidebarOpen(false);
               setVoice(true);

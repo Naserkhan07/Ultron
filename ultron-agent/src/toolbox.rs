@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, fs, path::PathBuf, sync::Mutex};
 
 use serde_json::{Value, json};
 
-use crate::{App, agents, browser, draw, pilot, tools, vision, screencheck};
+use crate::{App, agents, browser, draw, own, pilot, team, tools, vision, screencheck};
 
 pub struct Toolbox {
     path: PathBuf,
@@ -40,6 +40,8 @@ impl Toolbox {
 pub fn all(app: &App) -> Vec<Value> {
     let mut list = tools::definitions().as_array().cloned().unwrap_or_default();
     list.extend(agents::definitions());
+    list.push(team::definition());
+    list.extend(own::definitions());
     list.extend(browser::definitions());
     list.push(draw::definition());
     list.push(vision::definition());
@@ -58,7 +60,7 @@ pub const MORE: &str = "more_tools";
 /// only to hear that it is done.
 pub fn brief(app: &App) -> Value {
     // Saving a note waits for a yes, and what was misheard is easily taken for one.
-    const FEW: [&str; 4] = [pilot::OPEN, pilot::ACT, pilot::LOOK, "web_search"];
+    const FEW: [&str; 6] = [pilot::OPEN, pilot::ACT, pilot::LOOK, "web_search", own::REMINDER, own::CARE];
     let mut list: Vec<Value> = all(app).into_iter().filter(|d| FEW.contains(&name(d)) && app.toolbox.is_on(name(d))).collect();
     for tool in &mut list {
         if [pilot::OPEN, pilot::ACT].contains(&name(tool)) {
@@ -68,7 +70,7 @@ pub fn brief(app: &App) -> Value {
     }
     list.push(json!({"type": "function", "function": {"name": MORE,
         "description": "Get all other tools: work inside websites, files and folders, shell commands, drawing, taking and watching screenshots, \
-            saving and finding notes, the agent team. Call it at once if the task needs any of these.",
+            saving and finding notes, routines, the briefing, the agent team for large work. Call it at once if the task needs any of these.",
         "parameters": {"type": "object", "properties": {}}}}));
     json!(list)
 }
@@ -82,7 +84,8 @@ fn group(name: &str) -> &'static str {
         _ if browser::is_browser_tool(name) => "Browser",
         "web_search" | "web_fetch" => "Web",
         _ if pilot::is_pilot_tool(name) || name == draw::NAME || vision::is_vision_tool(name) || name == vision::LIVE || name == screencheck::WATCH => "This PC",
-        _ if agents::is_agent_tool(name) => "Agent team",
+        _ if own::is_own(name) => "Everyday",
+        _ if agents::is_agent_tool(name) || name == team::NAME => "Agent team",
         "remember" | "memory_search" | "make_skill" => "Memory and skills",
         "execute_shell_command" | "get_current_time" => "System",
         _ => "Files",

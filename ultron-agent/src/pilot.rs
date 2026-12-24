@@ -37,7 +37,7 @@ const MEDIA: [&str; 6] = ["volumeup", "volumedown", "mute", "playpause", "nexttr
 
 fn is_global_key(keys: &str) -> bool {
     let lower = keys.to_lowercase();
-    MEDIA.contains(&lower.as_str()) || matches!(lower.as_str(), "win+d" | "win")
+    MEDIA.contains(&lower.as_str()) || matches!(lower.as_str(), "win+d" | "win" | "win+tab" | "win+n" | "win+a" | "win+v" | "win+printscreen" | "alt+tab")
 }
 
 #[derive(Clone, Debug)]
@@ -1166,6 +1166,8 @@ impl Pilot {
                 }
                 match verdict {
                     Verdict::Refuse(why) => return Err(format!("refused: {why}")),
+                    Verdict::IfTold(what) if !app.approvals.told(session, what) => return Err(what.untold()),
+                    Verdict::IfTold(_) => {}
                     Verdict::Ask(why) => {
                         let card = json!({"command": format!("{shown}\nin {}", window.title)});
                         if !app.approvals.ask_to_act(session, ACT, &card, why).await {
@@ -1488,7 +1490,7 @@ impl Pilot {
                     None => return None,
                 };
                 // Anything that needs a yes is asked by the model's own tools.
-                if !matches!(self.verdict(&step, &place(&window)), Ok((Verdict::Allow, _))) {
+                if !matches!(self.verdict(&step, &place(&window)), Ok((Verdict::Allow | Verdict::IfTold(_), _))) {
                     return None;
                 }
                 let result = self.run_line(desktop, &step, &window).await.map(|()| said);

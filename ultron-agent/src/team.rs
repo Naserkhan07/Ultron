@@ -2,6 +2,9 @@
 //! with /team. The order is kept here, not left to a model, and each step is
 //! an ordinary call to one specialist, so it shows in the chat as it happens.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::{App, agents, chat::{Desk, NOT_APPROVED}, context};
@@ -27,6 +30,46 @@ pub fn goal(text: &str) -> Option<String> {
     let text = text.trim();
     let goal = if text.contains(COMMAND) { text.replacen(COMMAND, "", 1) } else { text.strip_prefix("/team ")?.to_string() };
     Some(goal.trim().to_string()).filter(|g| !g.is_empty())
+}
+
+pub const NAME: &str = "team";
+
+pub fn definition() -> Value {
+    json!({"type": "function", "function": {"name": NAME,
+        "description": "Put the whole specialist team (architect, builder, researcher, creator, marketer, sales and others) on one large goal: they plan it, do it, review it and repair it. \
+            Call it by yourself, without asking, when the user wants something big made or worked out in several parts, such as a website, a report with research or a business plan. Not for questions, small tasks or using apps: it takes minutes.",
+        "parameters": {"type": "object", "properties": {"goal": {"type": "string", "description": "All the user wants, in full"}}, "required": ["goal"]}}})
+}
+
+/// Whether a message is a goal for the whole team, without /team: something
+/// is to be made, and it is large or has several different parts.
+pub fn is_big(text: &str) -> bool {
+    static MAKE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:(?:ok(?:ay)?|hey|hi|please|now|so|ultron|can you|could you|will you|would you|help me(?: to)?|i want(?: you)?(?: to)?|i need(?: you)?(?: to)?|let's)[\s,.!]+)*(?:build|create|make|develop|design|write|plan|research|prepare|launch|produce|analy[sz]e|set up|come up with|start|compare|find)\b").unwrap()
+    });
+    static THINGS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(web\s?sites?|web\s?pages?|landing page|apps?|applications?|games?|dashboards?|tools?|scripts?|programs?|reports?|presentations?|slides|pitch(?: deck)?|documents?|business plan|marketing plan|plans?|strateg(?:y|ies)|campaigns?|courses?|proposals?|calendars?|spreadsheets?|budgets?|case stud(?:y|ies)|e-?books?|portfolio|blogs?|articles?|newsletters?|databases?|back\s?end|front\s?end|tests?|documentation|logo|brand)\b").unwrap()
+    });
+    static WORK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(research|competitors?|design|write|build|code|test|compare|market(?:ing)?|analy[sz]e|review|launch|plan|publish)\w*\b").unwrap()
+    });
+    static WHOLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(complete|full|fully|entire|end[- ]to[- ]end|from scratch|whole|in detail|detailed|professional|step by step|everything)\b").unwrap());
+    // Work inside an open app is for the mouse, not the team.
+    static HERE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(in|on|into) (notepad|word|excel|outlook|teams|chrome|brave|this (?:window|page|tab|file|document|field)|the (?:open|current)\b)|\b(?:new|this|the) (?:tab|folder|file|window)\b|\bopen\b").unwrap()
+    });
+    let words = text.split_whitespace().count();
+    if words < 7 || words > 400 || !MAKE.is_match(text.trim()) || HERE.is_match(text) {
+        return false;
+    }
+    let different = |find: &Regex| {
+        let mut all: Vec<String> = find.captures_iter(text).map(|m| m[1].to_lowercase().trim_end_matches('s').to_string()).collect();
+        all.sort();
+        all.dedup();
+        all.len()
+    };
+    let (things, work) = (different(&THINGS), different(&WORK));
+    things >= 1 && (things >= 3 || work >= 3 || (things >= 2 && work >= 2) || (WHOLE.is_match(text) && words >= 8))
 }
 
 /// The first JSON object with `key` in it; models like to write around it.
@@ -189,6 +232,22 @@ mod tests {
         assert_eq!(goal("/team make a site").as_deref(), Some("make a site"));
         assert_eq!(goal("ask the team to make a site"), None);
         assert_eq!(goal(":command[/team]{name=team} "), None);
+    }
+
+    #[test]
+    fn knows_a_big_goal_without_the_command() {
+        for big in [
+            "Build a complete website for my bakery with a menu and a contact page",
+            "Research my competitors, write a marketing plan and design a landing page",
+            "Hey Ultron, I want you to create a full business plan for a coffee shop in Hyderabad",
+            "make a to-do app, test it and write its documentation",
+        ] {
+            assert!(is_big(big), "{big}");
+        }
+        for small in ["write an email to my manager that I am late", "make a new folder called reports", "create a file called budget", "what is a business plan and how do I write one?",
+            "open Excel and make a budget report", "write a complete sentence", "plan my day", "find a good website for recipes", "make the text in this document bold and big please"] {
+            assert!(!is_big(small), "{small}");
+        }
     }
 
     #[test]

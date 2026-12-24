@@ -418,6 +418,8 @@ pub fn router(app: Arc<App>, console_dir: &std::path::Path) -> Router {
         .merge(crate::media::routes())
         .merge(crate::speech::routes())
         .merge(crate::cron_api::routes())
+        .merge(crate::own::routes())
+        .merge(crate::phone::routes())
         .route("/config/user-timezone", get(|| async {
             Json(json!({"timezone": iana_time_zone::get_timezone().unwrap_or_else(|_| "UTC".into())}))
         }))

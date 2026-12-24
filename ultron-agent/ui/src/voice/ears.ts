@@ -154,9 +154,20 @@ type Hearing = {
   onError(error: Error): void;
   /** Something else took the microphone. */
   onTaken(): void;
+  /**
+   * Only waiting for these words at the start of a sentence. Anything else is
+   * dropped after a moment without being read to its end.
+   */
+  only?: RegExp;
 };
 
+/** How long a sentence is listened to for the words it has to begin with. */
+const ONLY_MS = 3000;
+
 let inUse: { close(): void; taken(): void } | undefined;
+
+/** Whether nothing in this window listens. */
+export const microphoneFree = () => !inUse;
 
 export async function openEars(hearing: Hearing): Promise<Ears> {
   inUse?.taken();
@@ -188,6 +199,9 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
   let spoke = false;
   /** Whether this pause was already looked at. */
   let asked = false;
+  /** Whether the sentence began with the words waited for. */
+  let called = !hearing.only;
+  let ignored = false;
   /** The sentence being spoken, for the recogniser, and how much of it was sent. */
   let id = "";
   let sent = 0;
@@ -205,6 +219,10 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
   };
 
   const end = () => {
+    if (ignored) {
+      ignored = false;
+      return drop();
+    }
     const said = sentence!;
     const average = total / said.length;
     const [name, from, before] = [id, sent, sending];
@@ -238,7 +256,7 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
   const live = () => {
     // One bit at a time, in order. What was said meanwhile goes with the next.
     const pause = !asked && quiet * FRAME_MS >= WHOLE_MS;
-    if (sending || !sentence || (!pause && sentence.length - sent < BIT_FRAMES)) return;
+    if (ignored || sending || !sentence || (!pause && sentence.length - sent < BIT_FRAMES)) return;
     asked ||= pause;
     const now = sentence;
     const from = sent;
@@ -247,6 +265,11 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
       .then(({ text, mine: own, over, whole }) => {
         if (closed || sentence !== now) return;
         filtered = own !== undefined;
+        if (!called) {
+          called = hearing.only!.test(text);
+          ignored = !called && now.length * FRAME_MS > ONLY_MS;
+          if (!called) return;
+        }
         if (own && !spoke) {
           spoke = true;
           hearing.onStart?.();
@@ -281,6 +304,8 @@ export async function openEars(hearing: Hearing): Promise<Ears> {
       sentence = lead;
       id = crypto.randomUUID();
       asked = false;
+      called = !hearing.only;
+      ignored = false;
       lead = [];
       spoke = false;
       if (!filtered) hearing.onStart?.();

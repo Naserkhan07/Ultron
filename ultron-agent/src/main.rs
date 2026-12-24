@@ -3,7 +3,9 @@
 mod agents;
 mod api;
 mod approvals;
+mod briefing;
 mod browser;
+mod care;
 mod chat;
 mod context;
 mod cron;
@@ -12,6 +14,7 @@ mod desktop;
 mod draw;
 mod finder;
 mod gate;
+mod hindi;
 mod hinglish;
 mod instant;
 mod mcp;
@@ -20,6 +23,12 @@ mod media;
 mod office;
 mod office_app;
 mod memory;
+mod notices;
+mod own;
+mod phone;
+mod planner;
+mod routines;
+mod watcher;
 mod search;
 mod skill_maker;
 mod provider_api;
@@ -105,6 +114,11 @@ pub struct App {
     pub lineup: lineup::Lineup,
     pub media: media::Media,
     pub speech: Arc<speech::Speech>,
+    pub notices: notices::Notices,
+    pub routines: routines::Routines,
+    pub watcher: watcher::Watcher,
+    pub home: briefing::Home,
+    pub phone: phone::Phone,
 }
 
 impl App {
@@ -204,7 +218,7 @@ async fn main() -> anyhow::Result<()> {
     // Off limits even with approval. The workspace may sit inside the data
     // folder, so the data folder's files are listed one by one.
     let mut off_limits = vec![secret.clone()];
-    off_limits.extend(["chats.json", "chats.tmp", "active_model.json", "providers", ".master_key", ".master_key.tmp", "skills.json", "mcp.json", "mcp.tmp", "cron.json", "cron.tmp", "tools.json", "thinking.json", "models.json", "icons.json", "browser"].map(|f| data_dir.join(f)));
+    off_limits.extend(["chats.json", "chats.tmp", "active_model.json", "providers", ".master_key", ".master_key.tmp", "skills.json", "mcp.json", "mcp.tmp", "cron.json", "cron.tmp", "tools.json", "phone.json", "phone.tmp", "routines.json", "routines.tmp", "thinking.json", "models.json", "icons.json", "browser"].map(|f| data_dir.join(f)));
 
     let agent_dir = qwenpaw.join("workspaces").join("default");
     let app = Arc::new(App {
@@ -226,6 +240,11 @@ async fn main() -> anyhow::Result<()> {
         tools: tools::Tools { workspace: workspace.clone(), off_limits, agent_dir: agent_dir.clone() },
         approvals: Default::default(),
         speech: Arc::new(speech::Speech::new(args.speech_dir, data_dir.join("my-voice.wav"))),
+        notices: Default::default(),
+        routines: routines::Routines::open(data_dir.join("routines.json")),
+        watcher: Default::default(),
+        home: briefing::Home::open(data_dir.join("home.json")),
+        phone: phone::Phone::open(data_dir.join("phone.json")),
         media: media::Media { dir: data_dir.join("media") },
         desktop: desktop::Desktop::new(args.desktop_exe),
         vision: vision::Vision::new(),
@@ -241,6 +260,7 @@ async fn main() -> anyhow::Result<()> {
     println!("Ultron is running at http://{address}/");
     // Only once the port is ours, so a second copy cannot run tasks twice.
     cron::start(app.clone());
+    phone::start(app.clone());
     app.speech.warm();
     tokio::spawn(lineup::keep_fresh(app.clone()));
     let warming = app.clone();

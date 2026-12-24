@@ -17,6 +17,8 @@ export const toWindow = {
   float: (chat?: string) => ipc?.postMessage(`float:${chat ?? ""}`),
   /** Close the companion and show the main window with this chat. */
   restore: (chat?: string) => ipc?.postMessage(`restore:${chat ?? ""}`),
+  /** Close the companion and leave the main window as it is. */
+  hide: () => ipc?.postMessage("hide:"),
   size: (width: number, height: number) => ipc?.postMessage(`size:${Math.ceil(width)},${Math.ceil(height)}`),
   /** The parts of the page that show something. The window is cut to them. */
   shape: (boxes: [number, number, number, number][]) =>

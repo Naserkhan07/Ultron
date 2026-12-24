@@ -52,6 +52,8 @@ const FORGOTTEN: Duration = Duration::from_secs(60);
 
 static OWN_NAME: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b[aou]lt?r[aou]n\b").unwrap());
 
+static STOP: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"(?i)\b(stop|enough|okay|quiet|awake|bas|band|ruko|chup)\b").unwrap());
+
 /// A sentence that is being spoken.
 #[derive(Default)]
 struct Sentence {
@@ -91,6 +93,7 @@ pub struct Speech {
     ears: OnceLock<Option<OfflineRecognizer>>,
     live: OnceLock<Option<OnlineRecognizer>>,
     voice: OnceLock<Option<OfflineTts>>,
+    hindi: OnceLock<Option<OfflineTts>>,
     sentences: Mutex<HashMap<String, (Instant, Arc<Mutex<Sentence>>)>>,
 }
 
@@ -115,7 +118,7 @@ fn pieces(samples: &[f32], rate: usize) -> Vec<&[f32]> {
 impl Speech {
     /// `voice` is where a recording of the user's voice is kept.
     pub fn new(dir: PathBuf, voice: PathBuf) -> Self {
-        Self { one_voice: OneVoice::new(dir.join("voxlock"), voice), dir, ears: OnceLock::new(), live: OnceLock::new(), voice: OnceLock::new(), sentences: Mutex::default() }
+        Self { one_voice: OneVoice::new(dir.join("voxlock"), voice), dir, ears: OnceLock::new(), live: OnceLock::new(), voice: OnceLock::new(), hindi: OnceLock::new(), sentences: Mutex::default() }
     }
 
     fn file(&self, name: &str) -> Option<String> {
@@ -186,6 +189,21 @@ impl Speech {
         }).as_ref()
     }
 
+    /// Speaks Hindi, which the other voice cannot. It is there only if the user
+    /// installed it.
+    fn hindi(&self) -> Option<&OfflineTts> {
+        self.hindi.get_or_init(|| {
+            if !self.dir.join("tts-hi/hi_IN-rohan-medium.onnx").is_file() {
+                return None;
+            }
+            let mut config = OfflineTtsConfig::default();
+            config.model.num_threads = THREADS;
+            config.model.vits.model = self.file("tts-hi/hi_IN-rohan-medium.onnx");
+            config.model.vits.tokens = self.file("tts-hi/tokens.txt");
+            OfflineTts::create(&config)
+        }).as_ref()
+    }
+
     /// Load both models ahead of the first use, which would otherwise wait.
     pub fn warm(self: &Arc<Self>) {
         let speech = self.clone();
@@ -194,6 +212,7 @@ impl Speech {
             speech.live();
             speech.one_voice.warm();
             speech.voice();
+            speech.hindi();
         });
     }
 
@@ -352,6 +371,14 @@ impl Speech {
 
     /// `text` spoken, written to a WAV file.
     pub fn say(&self, text: &str, file: &Path) -> Result<(), &'static str> {
+        if hinglish::is_hindi(text) && let Some(voice) = self.hindi() {
+            let sounds = crate::hindi::sounds(text);
+            if !sounds.is_empty() {
+                let settings = GenerationConfig { phoneme_codepoints: Some(sounds), ..Default::default() };
+                let audio = voice.generate_with_config("", &settings, None::<fn(&[f32], f32) -> bool>).ok_or("that could not be spoken")?;
+                return audio.save(&file.to_string_lossy()).then_some(()).ok_or("could not write the audio");
+            }
+        }
         let voice = self.voice().ok_or("text to speech is not installed")?;
         let settings = GenerationConfig { num_steps: VOICE_STEPS, sid: SPEAKER, ..Default::default() };
         let audio = voice
@@ -378,12 +405,23 @@ struct Heard {
 async fn hear(state: AppState, Address(id): Address<String>, Query(heard): Query<Heard>, sound: Bytes) -> Response {
     let samples = samples(&sound);
     let app = state.0.clone();
+    let now = if heard.end { Now::End } else if heard.pause { Now::Pause } else { Now::Going };
+    let own_voice = app.notices.speaking();
     let text = tokio::task::spawn_blocking(move || {
         let opener = &app.pilot.opener;
-        app.speech.hear(&id, &samples, if heard.end { Now::End } else if heard.pause { Now::Pause } else { Now::Going }, &|text| mend(text, &|name| opener.knows(name), &|name| opener.sounds_like(name)))
+        app.speech.hear(&id, &samples, now, &|text| mend(text, &|name| opener.knows(name), &|name| opener.sounds_like(name)))
     })
     .await;
-    match text.unwrap_or(Err("the recording could not be read")) {
+    let text = text.unwrap_or(Err("the recording could not be read")).map(|mut said| {
+        // Ultron is saying a reminder: only "stop" counts then.
+        if own_voice && !STOP.is_match(&said.text) {
+            said = Said { mine: said.mine, ..Said::default() };
+        }
+        // The name of a routine is a whole command too.
+        said.whole |= now != Now::Going && state.0.routines.asked(&said.text).is_some();
+        said
+    });
+    match text {
         Ok(Said { text, mine: None, whole }) => Json(json!({"text": text, "whole": whole})).into_response(),
         Ok(Said { text, mine: Some((mine, over)), whole }) => Json(json!({"text": text, "whole": whole, "mine": mine, "over": over})).into_response(),
         Err(why) => fail(StatusCode::BAD_REQUEST, why),
@@ -510,6 +548,31 @@ mod tests {
             }).collect();
             tones.sort();
             println!("voice {sid}: about {} Hz", tones[tones.len() / 2]);
+        }
+    }
+
+    /// The Hindi voice speaks, and the recogniser says what it understood:
+    /// `cargo test speaks_hindi -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn speaks_hindi() {
+        let speech = Speech::new("models".into(), PathBuf::new());
+        let live = speech.live().unwrap();
+        for text in ["नमस्ते, मैं अल्ट्रॉन हूँ। आज मौसम बहुत अच्छा है।", "कल सुबह नौ बजे मैं आपको मीटिंग के बारे में याद दिला दूँगा।", "Maine Chrome khol diya hai.",
+            "आपके लैपटॉप की बैटरी 45 प्रतिशत है और चार्ज नहीं हो रही है।", "दरवाज़ा बंद करो और गाना चलाओ।", "ठीक है, फ़ाइल भेज दी गई है।", "Aapki do meeting hain, pehli 11 baje."] {
+            let file = std::env::temp_dir().join("ultron-hindi.wav");
+            let begun = Instant::now();
+            speech.say(text, &file).unwrap();
+            let took = begun.elapsed().as_secs_f32();
+            let wave = Wave::read(&file.to_string_lossy()).unwrap();
+            let stream = live.create_stream();
+            stream.set_option("language", "hi-IN");
+            stream.accept_waveform(wave.sample_rate(), &[vec![0.0; 8_000], wave.samples().to_vec(), vec![0.0; 16_000]].concat());
+            stream.input_finished();
+            while live.is_ready(&stream) {
+                live.decode(&stream);
+            }
+            println!("{text}\n  heard: {}  ({took:.2}s for {:.1}s)", stream_text(live, &stream), wave.samples().len() as f32 / wave.sample_rate() as f32);
         }
     }
 

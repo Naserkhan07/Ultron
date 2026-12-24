@@ -387,7 +387,7 @@ export function useUltron() {
   });
 
   /** Open a chat by its id, also one another window has just made. */
-  const openChat = useCallback((id: string) => void refresh().then(() => open(id)), [refresh, open]);
+  const openChat = useCallback((id: string) => refresh().then(() => open(id)), [refresh, open]);
 
   return { runtime, online, approvals, answerApproval, chatId, openChat, rewindLastUser };
 }

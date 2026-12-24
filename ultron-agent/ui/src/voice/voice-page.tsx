@@ -24,6 +24,9 @@ const UNFINISHED =
 /** Adding to a question this soon after it was sent makes it one question. */
 const ADD_MS = 3000;
 
+/** Called by name, it goes away again after this long with nothing to do. */
+const QUIET_MS = 12_000;
+
 /** Two pieces of speech as one text. A pause in mid-sentence is heard as a full stop. */
 const joined = (before: string, text: string) => {
   if (!before) return text;
@@ -87,6 +90,8 @@ export function VoicePage({
   onClose,
   onFloat,
   floating = false,
+  first,
+  onQuiet,
 }: {
   approvals: Approval[];
   answerApproval: (id: string, approved: boolean) => Promise<void>;
@@ -97,6 +102,10 @@ export function VoicePage({
   onFloat?: (() => void) | undefined;
   /** This is that small face. */
   floating?: boolean;
+  /** What was said together with "Hey Ultron". */
+  first?: string | undefined;
+  /** Called by name: told when nothing more is said for a while. */
+  onQuiet?: (() => void) | undefined;
 }) {
   const aui = useAui();
   const messages = useAuiState((s) => s.thread.messages);
@@ -108,6 +117,9 @@ export function VoicePage({
   const [silences, setSilences] = useState(0);
   const [turn, setTurn] = useState<Turn>();
   const [queued, setQueued] = useState<string>();
+  useEffect(() => {
+    if (first) setQueued(first);
+  }, [first]);
   const [problem, setProblem] = useState<string>();
   const [beat, setBeat] = useState<"wake" | "success" | "error">();
 
@@ -190,6 +202,8 @@ export function VoicePage({
     if ((talking || Date.now() < said.current.until) && isEcho(text, said.current.text)) return setLive("");
     if (STOP.test(text)) {
       if (talking || turn) interrupt();
+      // It may be a reminder or an alarm that is to be quiet.
+      void fetch("/api/day/hush", { method: "POST" }).catch(() => {});
       replacing.current = false;
       hold();
       collect("");
@@ -369,6 +383,15 @@ export function VoicePage({
   const toolName = isRunning && tool?.type === "tool-call" ? tool.toolName.replaceAll("_", " ") : undefined;
   const waiting = approvals.length > 0;
   const busy = Boolean(turn) || Boolean(queued);
+
+  const idle = !busy && !speaking && !waiting && !live && !draft;
+  const quiet = useRef(onQuiet);
+  quiet.current = onQuiet;
+  useEffect(() => {
+    if (!idle) return;
+    const timer = setTimeout(() => quiet.current?.(), QUIET_MS);
+    return () => clearTimeout(timer);
+  }, [idle]);
 
   const state: FaceState =
     beat === "error" || beat === "wake"

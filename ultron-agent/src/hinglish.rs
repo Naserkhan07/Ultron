@@ -97,47 +97,69 @@ fn vowel(c: char) -> Option<(&'static str, &'static str)> {
     })
 }
 
-fn by_sound(word: &str) -> String {
-    /// A consonant with the vowel after it. The unwritten "a" is `None`.
-    struct Sound {
-        start: &'static str,
-        vowel: Option<char>,
-        joined: bool,
-        nasal: bool,
-    }
+/// A consonant with the vowel after it. The unwritten "a" is `None`.
+pub struct Sound {
+    /// The consonant itself; none if the word or syllable begins with a vowel.
+    pub letter: Option<char>,
+    start: &'static str,
+    pub vowel: Option<char>,
+    joined: bool,
+    pub nasal: bool,
+    /// Whether a vowel is heard here.
+    pub spoken: bool,
+}
+
+/// The sounds of a word in Hindi letters.
+pub fn sounds(word: &str) -> Vec<Sound> {
     let mut sounds: Vec<Sound> = Vec::new();
-    let mut out = String::new();
     for c in word.chars() {
         if let Some(start) = consonant(c) {
-            sounds.push(Sound { start, vowel: None, joined: false, nasal: false });
+            sounds.push(Sound { letter: Some(c), start, vowel: None, joined: false, nasal: false, spoken: true });
         } else if vowel(c).is_some() {
             // A sign belongs to the consonant before it, a letter stands alone.
             match sounds.last_mut().filter(|s| ('\u{93e}'..='\u{94c}').contains(&c) && s.vowel.is_none()) {
                 Some(last) => last.vowel = Some(c),
-                None => sounds.push(Sound { start: "", vowel: Some(c), joined: false, nasal: false }),
+                None => sounds.push(Sound { letter: None, start: "", vowel: Some(c), joined: false, nasal: false, spoken: true }),
             }
         } else if let Some(last) = sounds.last_mut() {
             match c {
                 '\u{94d}' => last.joined = true,
                 '\u{902}' | '\u{901}' => last.nasal = true,
-                '\u{93c}' => last.start = match last.start { "j" => "z", "ph" => "f", other => other },
+                '\u{93c}' => {
+                    last.start = match last.start { "j" => "z", "ph" => "f", other => other };
+                    last.letter = last.letter.map(|l| match l {
+                        'क' => '\u{958}', 'ख' => '\u{959}', 'ग' => '\u{95a}', 'ज' => '\u{95b}', 'ड' => '\u{95c}', 'ढ' => '\u{95d}', 'फ' => '\u{95e}',
+                        other => other,
+                    });
+                }
                 _ => {}
             }
         }
     }
     // The unwritten "a" is silent at the end, and between two spoken vowels.
-    let mut spoken: Vec<bool> = sounds.iter().map(|s| !s.joined).collect();
+    for sound in &mut sounds {
+        sound.spoken = !sound.joined;
+    }
     let count = sounds.len();
-    for at in (0..count).rev().filter(|&at| sounds[at].vowel.is_none() && !sounds[at].nasal) {
+    for at in (0..count).rev() {
+        if sounds[at].vowel.is_some() || sounds[at].nasal {
+            continue;
+        }
         let last = at + 1 == count && count > 1;
-        let between = at > 0 && at + 1 < count && spoken[at - 1] && spoken[at + 1] && !sounds[at + 1].start.is_empty();
+        let between = at > 0 && at + 1 < count && sounds[at - 1].spoken && sounds[at + 1].spoken && !sounds[at + 1].start.is_empty();
         if last || between {
-            spoken[at] = false;
+            sounds[at].spoken = false;
         }
     }
+    sounds
+}
+
+fn by_sound(word: &str) -> String {
+    let sounds = sounds(word);
+    let mut out = String::new();
     for (at, sound) in sounds.iter().enumerate() {
         out.push_str(sound.start);
-        if spoken[at] {
+        if sound.spoken {
             let next = sounds.get(at + 1);
             let (middle, end) = sound.vowel.and_then(vowel).unwrap_or(("a", "a"));
             // chalao, not chalaao.
@@ -149,6 +171,40 @@ fn by_sound(word: &str) -> String {
     }
     out.extend(word.chars().filter(|c| ('०'..='९').contains(c)).map(|c| char::from(b'0' + (c as u32 - '०' as u32) as u8)));
     out
+}
+
+/// Words that are typed in Latin letters, back in Hindi ones.
+pub fn devanagari(word: &str) -> Option<&'static str> {
+    static BACK: LazyLock<HashMap<String, &str>> = LazyLock::new(|| {
+        let mut all = HashMap::new();
+        for word in HINDI.split_whitespace() {
+            all.entry(roman(word).to_lowercase()).or_insert(word);
+        }
+        for (hindi, typed) in SPELLING.iter() {
+            all.entry(typed.to_lowercase()).or_insert(*hindi);
+        }
+        // How people type them otherwise.
+        for (typed, hindi) in [("nahin", "नहीं"), ("nhi", "नहीं"), ("hu", "हूँ"), ("hun", "हूँ"), ("kyu", "क्यों"), ("kyun", "क्यों"), ("mai", "मैं"), ("mera", "मेरा"), ("aapki", "आपकी"),
+            ("aapke", "आपके"), ("diya", "दिया"), ("kiya", "किया"), ("gaya", "गया"), ("gayi", "गई"), ("raha", "रहा"), ("rahi", "रही"), ("tha", "था"), ("thi", "थी"), ("yeh", "यह"),
+            ("ye", "ये"), ("woh", "वह"), ("wo", "वो"), ("sakta", "सकता"), ("sakte", "सकते"), ("hoga", "होगा"), ("hogi", "होगी"), ("karna", "करना"), ("chahiye", "चाहिए"), ("aap", "आप"),
+            ("ka", "का"), ("ki", "की"), ("ke", "के"), ("ko", "को"), ("se", "से"), ("bhi", "भी"), ("aur", "और"), ("ek", "एक"), ("kal", "कल"), ("aaj", "आज"), ("abhi", "अभी"),
+            ("dunga", "दूँगा"), ("doonga", "दूँगा"), ("yaad", "याद"), ("baje", "बजे"), ("subah", "सुबह"), ("shaam", "शाम"), ("raat", "रात"), ("dopahar", "दोपहर"), ("samay", "समय")]
+        {
+            all.insert(typed.into(), hindi);
+        }
+        all
+    });
+    BACK.get(&word.to_lowercase()).copied()
+}
+
+/// Whether a text is Hindi, in either script. Words that English has too do
+/// not count.
+pub fn is_hindi(text: &str) -> bool {
+    const BOTH: &str = "the to is us do me par in so ho hi are main ab bad sab log band de le ki he she pe se us ke it on at has had no my all";
+    let words: Vec<String> = text.split(|c: char| !c.is_alphanumeric() && !is_hindi_letter(c)).filter(|w| !w.is_empty()).map(str::to_lowercase).collect();
+    let written = words.iter().filter(|w| w.starts_with(is_hindi_letter)).count();
+    let typed = words.iter().filter(|w| !BOTH.split(' ').any(|b| b == *w) && devanagari(w).is_some_and(|h| HINDI.split_whitespace().any(|k| k == h) || !SPELLING.contains_key(h))).count();
+    written * 3 >= words.len().max(1) || (typed >= 2 && typed * 4 >= words.len())
 }
 
 #[cfg(test)]
@@ -168,6 +224,16 @@ mod tests {
             assert!(leaning(english) < 0, "{english}");
         }
         assert_eq!(leaning(""), 0);
+    }
+
+    #[test]
+    fn knows_hindi_in_latin_letters() {
+        for hindi in ["Chrome khol diya hai.", "Main aapko kal subah yaad dila dunga.", "आज मौसम अच्छा है", "Aapki meeting 5 baje hai"] {
+            assert!(is_hindi(hindi), "{hindi}");
+        }
+        for english in ["Opened Chrome.", "It is 5 to 6 in the main hall.", "I do not see the file on the desktop, so what now?", "Kal-El is Superman."] {
+            assert!(!is_hindi(english), "{english}");
+        }
     }
 
     #[test]

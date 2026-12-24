@@ -69,6 +69,8 @@ enum Ask {
     Float(String),
     /// Close the companion and show the main window with its chat.
     Restore(String),
+    /// Close the companion and leave the main window where it is.
+    Hide,
     Size(f64, f64),
     /// What of the companion shows something: boxes as left, top, right and bottom in its page.
     Shape(Vec<[i32; 4]>),
@@ -85,6 +87,7 @@ impl Ask {
         match what {
             "float" => Some(Ask::Float(chat)),
             "restore" => Some(Ask::Restore(chat)),
+            "hide" => Some(Ask::Hide),
             "size" | "drag" => {
                 let (x, y) = rest.split_once(',')?;
                 let number = |n: &str| n.parse().ok().filter(|n: &f64| n.is_finite());
@@ -405,6 +408,10 @@ fn window(url: &str, data: &Path, agent: Agent, problem: Option<String>) -> Resu
                             "window.dispatchEvent(new CustomEvent('ultron:chat', {{ detail: '{chat}' }}))"
                         ));
                     }
+                    Ask::Hide => {
+                        floating = None;
+                        let _ = webview.evaluate_script("window.dispatchEvent(new Event('ultron:quiet'))");
+                    }
                     Ask::Size(width, height) => {
                         if let Some((_, window)) = &floating {
                             resize(window, width, height);
@@ -524,6 +531,7 @@ mod tests {
     fn reads_what_the_page_asks() {
         assert_eq!(Ask::read("float:ab-12"), Some(Ask::Float("ab-12".into())));
         assert_eq!(Ask::read("restore:x');alert(1)//"), Some(Ask::Restore("xalert1".into())));
+        assert_eq!(Ask::read("hide:"), Some(Ask::Hide));
         assert_eq!(Ask::read("size:300,9000"), Some(Ask::Size(300.0, 640.0)));
         assert_eq!(Ask::read("drag:88,-4"), Some(Ask::Drag(88.0, -4.0)));
         assert_eq!(Ask::read("shape:0,-4,20,30;5,6,7,8"), Some(Ask::Shape(vec![[0, -4, 20, 30], [5, 6, 7, 8]])));

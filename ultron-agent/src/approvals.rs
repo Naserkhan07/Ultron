@@ -12,6 +12,8 @@ pub struct Approvals(
     Mutex<HashMap<String, (Value, oneshot::Sender<bool>)>>,
     /// Chats where the user said no to something in the request at hand.
     Mutex<HashSet<String>>,
+    /// The last two things the user said in a chat.
+    Mutex<HashMap<String, Vec<String>>>,
 );
 
 /// Removes the request however the wait ends (answered, timed out, chat stopped).
@@ -25,8 +27,21 @@ impl Drop for Pending<'_> {
 
 impl Approvals {
     /// A new request from the user: an earlier no was about the one before.
-    pub fn begin(&self, session_id: &str) {
+    pub fn begin(&self, session_id: &str, said: &str) {
+        let mut all = self.2.lock().unwrap();
+        let told = all.entry(session_id.to_string()).or_default();
+        told.push(said.to_string());
+        // "Delete it", "which one?", "the first": the one before counts too.
+        if told.len() > 2 {
+            told.remove(0);
+        }
+        drop(all);
         self.1.lock().unwrap().remove(session_id);
+    }
+
+    /// Whether the user asked for this in their own words.
+    pub fn told(&self, session_id: &str, what: crate::gate::What) -> bool {
+        self.2.lock().unwrap().get(session_id).is_some_and(|told| told.iter().any(|said| what.is_in(said)))
     }
 
     /// Whether the user said no since `begin`.
@@ -131,7 +146,7 @@ mod tests {
         assert!(!asked.await.unwrap() && approvals.refused("s1") && !approvals.refused("s2"));
         // Answered at once, without another question.
         assert!(!approvals.ask_to_act("s1", "browser", &json!({}), "why").await);
-        approvals.begin("s1");
+        approvals.begin("s1", "");
         assert!(!approvals.refused("s1"));
     }
 }

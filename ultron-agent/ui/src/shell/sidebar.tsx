@@ -1,7 +1,7 @@
 "use client";
 
 import { ThreadListPrimitive, useAui, useAuiState } from "@assistant-ui/react";
-import { AudioLinesIcon, ChevronDownIcon, PlusIcon, RotateCcwIcon } from "lucide-react";
+import { AlarmClockIcon, AudioLinesIcon, ChevronDownIcon, PlusIcon, RotateCcwIcon } from "lucide-react";
 import { Fragment, useMemo, useState, type ReactNode } from "react";
 import { ThreadListSearch } from "@/components/assistant-ui/elements/thread-list.aui";
 import { useDemoThreadListGroups } from "./thread-list-groups";
@@ -23,13 +23,15 @@ const SIDEBAR_SKELETON_WIDTHS = [
 
 export function Sidebar({
   online,
-  voice,
+  page,
   onVoice,
+  onDay,
   onNavigate,
 }: {
   online: boolean;
-  voice: boolean;
+  page: "chat" | "voice" | "day";
   onVoice: () => void;
+  onDay: () => void;
   onNavigate?: (() => void) | undefined;
 }): ReactNode {
   const navigation = useMemo(() => ({ onNavigate }), [onNavigate]);
@@ -55,13 +57,22 @@ export function Sidebar({
           <button
             type="button"
             onClick={onVoice}
-            aria-current={voice ? "page" : undefined}
+            aria-current={page === "voice" ? "page" : undefined}
             title="Voice Mode (Alt+Shift+V)"
             aria-keyshortcuts="Alt+Shift+V"
-            className="hover:bg-foreground/[0.04] aria-[current=page]:bg-foreground/[0.06] rounded-control my-1 flex h-8 w-full shrink-0 items-center gap-2 px-2.5 text-[13px] transition-colors"
+            className="hover:bg-foreground/[0.04] aria-[current=page]:bg-foreground/[0.06] rounded-control mt-1 flex h-8 w-full shrink-0 items-center gap-2 px-2.5 text-[13px] transition-colors"
           >
             <AudioLinesIcon className="size-3.5" />
             Voice Mode
+          </button>
+          <button
+            type="button"
+            onClick={onDay}
+            aria-current={page === "day" ? "page" : undefined}
+            className="hover:bg-foreground/[0.04] aria-[current=page]:bg-foreground/[0.06] rounded-control mb-1 flex h-8 w-full shrink-0 items-center gap-2 px-2.5 text-[13px] transition-colors"
+          >
+            <AlarmClockIcon className="size-3.5" />
+            Reminders & routines
           </button>
           {hasThreads ? (
             <ThreadListSearch

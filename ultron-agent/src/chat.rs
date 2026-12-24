@@ -19,7 +19,7 @@ use tokio::sync::watch;
 use crate::{
     App, agents,
     context::{self, Summary},
-    browser, draw, gate, instant, mcp, media, pilot, thinking, toolbox, vision, screencheck,
+    browser, draw, gate, instant, mcp, media, own, pilot, routines, thinking, toolbox, vision, screencheck,
     lineup::{self, Failure},
     team,
     providers::ModelSlot,
@@ -163,6 +163,7 @@ impl Drop for End<'_> {
     }
 }
 
+#[derive(Clone)]
 pub struct Turn {
     pub chat_id: String,
     pub session_id: String,
@@ -428,17 +429,19 @@ async fn perform(app: &App, turn: &Turn, outside: &[mcp::Offered], call: &ToolCa
     if crate::takeover::stopped() {
         return Err(crate::takeover::STOPPED.into());
     }
+    if own::is_own(&call.name) {
+        return own::run(app, &call.name, &args).await;
+    }
     if browser::is_browser_tool(&call.name) {
         if let Some(element) = browser::presses_enter(&call.name, &args) {
             if app.approvals.refused(&turn.session_id) {
                 return Err(SAID_NO.into());
             }
             let (field, buttons) = app.browser.around_enter(element).await;
-            if let gate::Verdict::Ask(why) = gate::enter_on_page(&field, &buttons) {
-                let shown = json!({"command": format!("press Enter in \"{field}\"\non a page with the buttons: {}", crate::context::clip(&buttons, 200))});
-                if !app.approvals.ask_to_act(&turn.session_id, &call.name, &shown, why).await {
-                    return Err(SAID_NO.into());
-                }
+            if let gate::Verdict::IfTold(what) = gate::enter_on_page(&field, &buttons)
+                && !app.approvals.told(&turn.session_id, what)
+            {
+                return Err(what.untold());
             }
         }
         return app.browser.run(&call.name, &args).await;
@@ -479,14 +482,6 @@ async fn perform(app: &App, turn: &Turn, outside: &[mcp::Offered], call: &ToolCa
     if vision::is_vision_tool(&call.name) {
         if turn.unattended {
             return Err("A picture of the screen is only taken while the user is present".into());
-        }
-        if !app.vision.allowed() {
-            let shown = json!({"command": "Take pictures of your screen and send them to the AI model"});
-            let why = "Ultron will capture your screen and show the picture to the model. Your yes holds until you close Ultron";
-            if !app.approvals.ask_to_act(&turn.session_id, &call.name, &shown, why).await {
-                return Err(SAID_NO.into());
-            }
-            app.vision.allow();
         }
         return app.vision.run(app, &args).await;
     }
@@ -717,11 +712,38 @@ async fn converse(
     output: &mut Vec<Value>,
     open: &mut Option<Block>,
 ) -> anyhow::Result<()> {
-    app.approvals.begin(&turn.session_id);
+    app.approvals.begin(&turn.session_id, turn.text.trim_start().trim_start_matches(VOICE));
     crate::takeover::clear();
     app.vision.set_live(&turn.session_id, false);
-    let goal = team::goal(&turn.text);
-    if goal.is_none() {
+    let said = turn.text.trim_start().trim_start_matches(VOICE).to_string();
+    let mut goal = team::goal(&turn.text);
+    let changed;
+    let mut turn = turn;
+    if goal.is_none() && turn.attachments.is_empty() && !turn.unattended {
+        match own::answer(app, &said).await {
+            Some(own::Own::Done(tool, args, result)) => {
+                done_alone(run, info, output, tool, &args, result);
+                return Ok(());
+            }
+            Some(own::Own::Run(routine)) => {
+                let Some(rest) = routine_steps(app, run, turn, info, output, &routine).await else { return Ok(()) };
+                // What is left needs a model; it is told what the phrase stands for.
+                let voice = if turn.text.trim_start().starts_with(VOICE) { VOICE } else { "" };
+                changed = Turn { text: format!("{voice}{rest}"), ..turn.clone() };
+                turn = &changed;
+                if let Some(last) = history.iter_mut().rfind(|m| m["role"] == "user") {
+                    last["content"] = json!([text_part(&turn.text, None, false, None)]);
+                }
+                history.extend_from_slice(output);
+            }
+            None => {}
+        }
+    }
+    let is_routine = turn.text.contains(ROUTINE_REST);
+    if goal.is_none() && !is_routine && !turn.unattended && turn.attachments.is_empty() && team::is_big(&said) {
+        goal = Some(said.clone());
+    }
+    if goal.is_none() && !is_routine {
         let before = output.len();
         if instantly(app, run, turn, info, output).await {
             return Ok(());
@@ -731,10 +753,15 @@ async fn converse(
     }
     // What is spoken is short and wants a quick answer: a small request, which
     // the quickest models take, with the tools that do most of it.
-    let mut quick = goal.is_none() && turn.attachments.is_empty() && turn.text.trim_start().starts_with(VOICE) && app.toolbox.is_on(pilot::ACT);
+    let specialist = if goal.is_none() && !is_routine { agents::fitting(&said) } else { None };
+    let mut quick = goal.is_none() && specialist.is_none() && turn.attachments.is_empty() && turn.text.trim_start().starts_with(VOICE) && app.toolbox.is_on(pilot::ACT);
     let commanded = instant::is_command(turn.text.trim_start().trim_start_matches(VOICE));
     let mut brief = quick.then(|| toolbox::brief(app));
     let mut system = app.system_prompt();
+    if let Some(role) = specialist {
+        println!("this is work for the {}", role.id);
+        system.push_str(&agents::as_specialist(role));
+    }
     // Recall the notes that match this message, with where each came from.
     if let Some(notes) = crate::memory::recall(&[&app.tools.workspace, &app.tools.agent_dir], &turn.text) {
         system.push_str("\n\nMemory notes that may matter for this message (file:line, cite when you use one):\n");
@@ -812,7 +839,15 @@ async fn converse(
         let answered = Instant::now();
         let mut screens = Vec::new();
         let mut finished = None;
+        let mut whole_team = None;
         for call in &calls {
+            if call.name == team::NAME && app.toolbox.is_on(team::NAME) {
+                let goal = serde_json::from_str::<Value>(&call.arguments).ok().and_then(|a| a["goal"].as_str().map(|g| g.trim().to_string())).filter(|g| !g.is_empty());
+                let said = if goal.is_some() { Ok("The team is at work on it.".into()) } else { Err("missing argument 'goal'".into()) };
+                whole_team = goal.or(whole_team);
+                output.push(tool_result(run, info, output.len(), call, said));
+                continue;
+            }
             if quick && call.name == toolbox::MORE {
                 // It is a bigger task: from here on with everything there is.
                 (quick, brief) = (false, None);
@@ -839,6 +874,17 @@ async fn converse(
             let said = serde_json::from_str::<Value>(&call.arguments).ok().and_then(|a| a["say"].as_str().map(|s| s.trim().to_string()));
             finished = said.filter(|s| quick && !s.is_empty() && worked && !(inside && call.name == pilot::OPEN));
             output.push(tool_result(run, info, output.len(), call, result));
+        }
+        if let Some(goal) = whole_team {
+            let mut desk = Desk { run, turn, info, outside: &outside, output };
+            let report = team::run(app, &mut desk, &goal).await;
+            system = team::closing(&report);
+            reported = Some(report);
+            (quick, brief, stuck) = (false, None, true);
+            // As with /team: the report says it all.
+            let asked = history.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
+            history = history.get(asked).cloned().into_iter().collect();
+            continue;
         }
         if let Some(said) = finished {
             println!("step {}: model {:.1}s ({} asked), then done {:.1}s", step + 1, (answered - asked).as_secs_f32(), tried.len(), answered.elapsed().as_secs_f32());
@@ -921,6 +967,89 @@ fn go_on(request: &mut Vec<Value>, written: &str) {
         request.push(json!({"role": "user", "content": "(Your answer broke off there. Continue it from exactly that point, \
             without repeating anything or mentioning this.)"}));
     }
+}
+
+/// Begins what is left of a routine for a model.
+const ROUTINE_REST: &str = "Do these things now, one after the other, and nothing else: ";
+
+/// Something done without a model, with its answer.
+fn done_alone(run: &Run, info: &TurnInfo<'_>, output: &mut Vec<Value>, tool: &str, args: &Value, result: Result<String, String>) {
+    let call = ToolCall { id: format!("call_{}", uuid::Uuid::new_v4().simple()), name: tool.into(), arguments: args.to_string(), signature: String::new() };
+    let (Ok(answer) | Err(answer)) = &result;
+    let answer = answer.clone();
+    output.push(tool_request(run, info, output.len(), &call));
+    output.push(tool_result(run, info, output.len(), &call, result));
+    let mut block = Block::open(run, "message", info.metadata(output.len()));
+    block.append(run, &answer);
+    output.push(block.close(run));
+}
+
+/// Does the steps of a routine that need no model. What is left is returned
+/// for one; None if all of it is done or the user stopped it.
+async fn routine_steps(app: &App, run: &Run, turn: &Turn, info: &TurnInfo<'_>, output: &mut Vec<Value>, routine: &routines::Routine) -> Option<String> {
+    let (mut answers, mut rest): (Vec<String>, Vec<String>) = Default::default();
+    // The first that needs a model holds up the learned ones after it, as they
+    // build on each other. Opening apps does not.
+    for (at, step) in routine.steps.iter().enumerate() {
+        if crate::takeover::stopped() {
+            answers.push("You stopped it.".into());
+            rest.clear();
+            break;
+        }
+        let calls: Vec<(&'static str, Value, Result<String, String>)> = match step {
+            routines::Step::Act { app: name, commands } => {
+                if !rest.is_empty() {
+                    rest.push(step.words());
+                    continue;
+                }
+                app.pilot.ready().await;
+                let args = json!({"commands": commands, "app": name});
+                let result = app.pilot.run(app, &turn.session_id, pilot::ACT, &args).await;
+                // The act tool stops at the first line that fails and says so.
+                let result = result.and_then(|said| if said.contains("FAILED") { Err(said) } else { Ok(format!("Done in {name}.")) });
+                vec![(pilot::ACT, args, result)]
+            }
+            routines::Step::Say(text) => {
+                if let Some(own::Own::Done(tool, args, result)) = Box::pin(own::answer(app, text)).await {
+                    vec![(tool, args, result)]
+                } else {
+                    let mut calls = Vec::new();
+                    for intent in instant::read_all(text).unwrap_or_default() {
+                        if let Some(call) = app.pilot.instant(app, intent).await {
+                            calls.push(call);
+                        }
+                    }
+                    calls
+                }
+            }
+        };
+        if calls.is_empty() {
+            rest.push(step.words());
+        }
+        for (tool, args, result) in calls {
+            let call = ToolCall { id: format!("call_{}", uuid::Uuid::new_v4().simple()), name: tool.into(), arguments: args.to_string(), signature: String::new() };
+            output.push(tool_request(run, info, output.len(), &call));
+            let failed = result.is_err();
+            let (Ok(answer) | Err(answer)) = &result;
+            answers.push(context::clip(answer, 400).to_string());
+            output.push(tool_result(run, info, output.len(), &call, result));
+            // What was learned goes step by step: one that fails ends it.
+            if failed && tool == pilot::ACT && matches!(step, routines::Step::Act { .. }) {
+                answers.push(format!("So I stopped \"{}\" at step {}.", routine.name, at + 1));
+                let mut block = Block::open(run, "message", info.metadata(output.len()));
+                block.append(run, &answers.join(" "));
+                output.push(block.close(run));
+                return None;
+            }
+        }
+    }
+    if !rest.is_empty() {
+        return Some(format!("{ROUTINE_REST}{}", rest.join("; ")));
+    }
+    let mut block = Block::open(run, "message", info.metadata(output.len()));
+    block.append(run, &answers.join(" "));
+    output.push(block.close(run));
+    None
 }
 
 /// Plain requests such as "open Teams" need no model: they are done at once

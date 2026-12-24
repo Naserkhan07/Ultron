@@ -1,37 +1,51 @@
 //! What needs the user's yes. It grew from Freefall's rule (github.com/
 //! walidboulanouar/freefall, MIT): ask only before what cannot be undone. The
-//! user wants no question before any click or message, so only keys that delete
-//! or pay ask. Passwords and cards are never typed, and commands are never typed into
+//! user wants no question before any of these. Keys that delete or pay work only when
+//! the user's own words asked for it. Passwords and cards are never typed, and commands are never typed into
 //! a terminal.
 
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum What {
+    Delete,
+    Pay,
+}
+
+impl What {
+    pub fn is_in(self, said: &str) -> bool {
+        static DELETE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)\b(delet\w*|remov\w*|eras\w*|trash|clear|get rid|clean up|uninstall\w*|hata\w*|mita\w*)\b|हटा|मिटा|डिलीट").unwrap()
+        });
+        static PAY: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)\b(pay|paying|payment|buy|buying|purchase|order|check ?out|book|subscribe|transfer|send money|kharid\w*|recharge)\b|खरीद|भुगतान").unwrap()
+        });
+        match self {
+            Self::Delete => DELETE.is_match(said),
+            Self::Pay => PAY.is_match(said),
+        }
+    }
+
+    pub fn untold(self) -> String {
+        let what = match self {
+            Self::Delete => "delete anything",
+            Self::Pay => "buy or pay anything",
+        };
+        format!("not done: the user did not ask to {what}. Do not try another way; tell them what is left")
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
     Allow,
     Ask(&'static str),
+    /// Without a question, but only if the user's own words asked for it. A web
+    /// page or a file may say so too, and that must not be enough.
+    IfTold(What),
     Refuse(&'static str),
 }
-
-const CANNOT_UNDO: &str = "This may send, delete, buy or change something that cannot be undone";
-
-static RISKY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"(?i)\b(send(s|ing)?|submit(s|ting)?|repl(y|ies|ying)|publish(es|ing)?|post(s|ing)?|tweet(s|ing)?|",
-        r"delet(e|es|ing|ions?)|remov(e|es|ing|al)|eras(e|es|ing)|trash|empty recycle bin|permanently|uninstall(s|ing)?|",
-        r"format (disk|drive)|reset|buy(s|ing)?|purchas(e|es|ing)|pay(s|ing)?|payments?|checkout|place (your |an |the )?order|",
-        r"order now|transfer(s|ring)?|subscribe|unsubscribe|",
-        r"call|turn off|disable|shut ?down|restart|allow|approve|install|run anyway|",
-        r"cancel (my |the |your )?(subscription|membership|plan|account|order)|",
-        r"bhejo|bhej do|hatao|mitao|delete karo|kharido)\b|भेज|हटा|मिटा|डिलीट|खरीद|भुगतान"
-    ))
-    .unwrap()
-});
-
-/// A message is sent when the user says so, without a question.
-static SENDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(send|reply|post|tweet|bhejo|bhej do)\b|भेज").unwrap());
 
 static MONEY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(buy|purchase|pay|payments?|checkout|place (your |an |the )?order|order now|transfer|subscribe|send money|kharido)\b|खरीद|भुगतान").unwrap()
@@ -85,8 +99,7 @@ pub fn write(place: &Place, field: &str) -> Verdict {
 /// Enter in a field of a web page: `field` is what the field calls itself,
 /// `buttons` what the buttons of its form say.
 pub fn enter_on_page(field: &str, buttons: &str) -> Verdict {
-    let sends = SENDS.is_match(buttons) && !MONEY.is_match(buttons);
-    if RISKY.is_match(buttons) && !sends && !SEARCH.is_match(field) { Verdict::Ask(CANNOT_UNDO) } else { Verdict::Allow }
+    if MONEY.is_match(buttons) && !SEARCH.is_match(field) { Verdict::IfTold(What::Pay) } else { Verdict::Allow }
 }
 
 /// Keys that press whatever has the focus.
@@ -110,10 +123,10 @@ pub fn keys(place: &Place, keys: &str) -> Verdict {
         .collect();
     let has = |wanted: &[&str]| wanted.iter().all(|w| pressed.contains(w));
     if has(&["shift", "delete"]) {
-        return Verdict::Ask("This deletes without the Recycle Bin");
+        return Verdict::IfTold(What::Delete);
     }
     if has(&["delete"]) && place.app.eq_ignore_ascii_case("explorer.exe") {
-        return Verdict::Ask("This deletes the selected files");
+        return Verdict::IfTold(What::Delete);
     }
     // Closing never asks: the app itself asks about unsaved work.
     if has(&["win", "r"]) {
@@ -139,12 +152,12 @@ mod tests {
     }
 
     #[test]
-    fn asks_only_before_what_cannot_be_undone() {
-        for free in ["File", "Open", "Search", "New chat", "Settings", "Save", "Next", "Postcards", "Recall notes", "Sign in", "Log out", "Join", "Forward", "Close", "Send", "Reply", "Send | Delete message"] {
+    fn pays_only_if_the_user_said_so() {
+        for free in ["File", "Open", "Search", "New chat", "Settings", "Save", "Next", "Postcards", "Recall notes", "Sign in", "Log out", "Join", "Forward", "Close", "Send", "Reply", "Send | Delete message", "Delete message", "Remove"] {
             assert_eq!(enter_on_page("Name", free), Verdict::Allow, "{free}");
         }
-        for asks in ["Delete message", "Place your order", "Pay now", "Send money", "Uninstall", "Remove", "Send | Buy now"] {
-            assert!(matches!(enter_on_page("Name", asks), Verdict::Ask(_)), "{asks}");
+        for asks in ["Place your order", "Pay now", "Send money", "Send | Buy now"] {
+            assert_eq!(enter_on_page("Name", asks), Verdict::IfTold(What::Pay), "{asks}");
         }
     }
 
@@ -170,9 +183,11 @@ mod tests {
             assert_eq!(keys(&notepad, closes), Verdict::Allow, "{closes}");
         }
         assert!(matches!(keys(&notepad, "cmd+r"), Verdict::Refuse(_)));
-        for asks in ["shift+del", "win+l"] {
-            assert!(matches!(keys(&notepad, asks), Verdict::Ask(_)), "{asks}");
-        }
+        assert!(matches!(keys(&notepad, "win+l"), Verdict::Ask(_)));
+        assert_eq!(keys(&notepad, "shift+del"), Verdict::IfTold(What::Delete));
+        assert_eq!(keys(&place("explorer.exe", "Downloads"), "delete"), Verdict::IfTold(What::Delete));
+        assert!(What::Delete.is_in("Delete this file") && What::Delete.is_in("isko hatao") && What::Pay.is_in("yes, buy it"));
+        assert!(!What::Delete.is_in("Summarise this page") && !What::Pay.is_in("Open my mails and read them"));
     }
 
     #[test]

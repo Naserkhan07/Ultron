@@ -58,7 +58,7 @@ static AFTER: LazyLock<Regex> = LazyLock::new(|| re(r"(?:[\s,]+(?:please|for me|
 static TASK: LazyLock<Regex> = LazyLock::new(|| {
     re(r"\b(and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if|aur|phir|mein)\b|[,;:!?]")
 });
-static OPEN: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:open|launch|start|run|show me|go to)\s+(?:up\s+)?(.+)$"));
+static OPEN: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:open|launch|start|run|show me|go to|switch to|bring up|take me to)\s+(?:up\s+)?(.+)$"));
 static OPEN_HINDI: LazyLock<Regex> =
     LazyLock::new(|| re(r"^(.+?)\s+(?:kholo|khol\s*do|kholna|open\s+karo|open\s+kar\s*do|chalu\s+karo|chala\s*do)$"));
 static CLOSE_HINDI: LazyLock<Regex> =
@@ -82,6 +82,29 @@ static SCROLL: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PRESS: LazyLock<Regex> = LazyLock::new(|| re(r"^press\s+(?:the\s+)?([\w+ ]{1,30}?)(?:\s+keys?)?$"));
 static TYPE: LazyLock<Regex> = LazyLock::new(|| re("^type\\s+[\"\u{201c}'](.+)[\"\u{201d}']$"));
+/// Said without quotes: everything after it is the text. What sounds like a
+/// wish for something to be written is left to a model.
+static DICTATE: LazyLock<Regex> = LazyLock::new(|| re(r"^type(?:\s+(?:out|in|down))?[\s:,]+(.+)$|^(.+?)\s+(?:type|likh)\s*(?:karo|kar\s*do|do|o)$"));
+static NOT_DICTATED: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(?:(?:an?|some|me|my|the|something|it|this|that|in|into|on|here|about)\b)|\b(?:in|into|on)\s+(?:the|my)\s+\S+(?:\s+\S+)?$|",
+        r"\b(?:and|then|aur|phir)\s+(?:then\s+)?(?:press|hit|click|tap|send|save|submit|enter|close|open|minimi[sz]e|maximi[sz]e|copy|select|search|go|type|scroll)\b"
+    ))
+});
+/// "Open Brave minimize", said in one breath.
+static ONE_BREATH: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(?P<a>.*?\b(?:open|launch|start|switch\s+to|go\s+to)\s+\S+?(?:\s+\S+?){0,2}?)\s+",
+        r"(?P<b>(?:minimi[sz]e|maximi[sz]e|scroll\s+(?:up|down)|full\s*screen|close\s+(?:it|this|the\s+tab)|new\s+tab|type\s+\S|refresh|reload|zoom\s+(?:in|out)).*)$"
+    ))
+});
+/// "In Notepad, type hello": the app first.
+static IN_APP: LazyLock<Regex> = LazyLock::new(|| {
+    re(concat!(
+        r"^(?:in|on)\s+(?:the\s+|my\s+)?(?P<app>[\w.+-]+(?:\s+[\w.+-]+)?)\s*,?\s+",
+        r"(?P<b>(?:type|press|click|double|right|tap|scroll|minimi[sz]e|maximi[sz]e|close|open\s+(?:a\s+)?new|new|next|copy|paste|cut|undo|redo|save|select|zoom|refresh|reload|go\s+(?:back|to))\b.*)$"
+    ))
+});
 /// Every window of an app, not only the one in front.
 static CLOSE_ALL: LazyLock<Regex> = LazyLock::new(|| {
     re(concat!(
@@ -219,6 +242,16 @@ static BETWEEN: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A request of one or more plain steps, or None if any of it needs a model.
 pub fn read_all(text: &str) -> Option<Vec<Intent>> {
+    let tidy = POLITE.replace(text.trim(), "").into_owned();
+    if let Some(m) = IN_APP.captures(&tidy) {
+        return read_all(&format!("open {} and {}", &m["app"], &m["b"]));
+    }
+    if let Some(m) = ONE_BREATH.captures(&tidy)
+        && !BETWEEN.is_match(m["a"].trim())
+        && !["and", "then", "aur", "phir"].iter().any(|w| m["a"].to_lowercase().ends_with(&format!(" {w}")))
+    {
+        return read_all(&format!("{} and {}", m["a"].trim_end_matches(','), &m["b"]));
+    }
     if let Some(one) = read(text) {
         return Some(vec![one]);
     }
@@ -436,6 +469,37 @@ static SHORTCUTS: LazyLock<Vec<(Regex, &str, &str)>> = LazyLock::new(|| {
         (r"^previous\s+(?:song|track)$", "prevtrack", "Previous track."),
         (r"^(?:(?:click|press|tap|hit)\s+(?:on\s+)?(?:the\s+)?(?:windows?|start|win)(?:\s+(?:button|key|icon|menu))?|open\s+(?:the\s+)?start(?:\s+menu)?)$", "win", "Pressed the Windows button."),
         (r"^show\s+(?:me\s+)?(?:the\s+)?desktop$", "win+d", "Here is the desktop."),
+        (r"^copy(?:\s+(?:it|this|that|the\s+(?:text|selection|file|page|document)|this\s+(?:text|file|page|document)))?(?:\s+(?:karo|kar\s*do))?$", "ctrl+c", "Copied."),
+        (r"^cut(?:\s+(?:it|this|that|the\s+(?:text|selection|file|page|document)|this\s+(?:text|file|page|document)))?$", "ctrl+x", "Cut."),
+        (r"^paste(?:\s+(?:it|this|that|the\s+(?:text|selection|file|page|document)|this\s+(?:text|file|page|document)))?(?:\s+(?:here|karo|kar\s*do))?$", "ctrl+v", "Pasted."),
+        (r"^select\s+(?:all|everything)(?:\s+(?:text|of\s+it))?$", "ctrl+a", "Selected everything."),
+        (r"^redo(?:\s+(?:it|this|that|the\s+(?:text|selection|file|page|document)|this\s+(?:text|file|page|document)))?$", "ctrl+y", "Done again."),
+        (r"^save(?:\s+(?:it|this|that|the\s+(?:text|selection|file|page|document)|this\s+(?:text|file|page|document)))?(?:\s+(?:karo|kar\s*do))?$", "ctrl+s", "Pressed save."),
+        (r"^print(?:\s+(?:it|this|that|the\s+(?:text|selection|file|page|document)|this\s+(?:text|file|page|document)))?$", "ctrl+p", "Opened printing."),
+        (r"^(?:open\s+)?(?:a\s+)?new\s+window$", "ctrl+n", "New window."),
+        (r"^(?:first)\s+tab$|^(?:go|switch)\s+to\s+(?:the\s+)?first\s+tab$", "ctrl+1", "First tab."),
+        (r"^last\s+tab$|^(?:go|switch)\s+to\s+(?:the\s+)?last\s+tab$", "ctrl+9", "Last tab."),
+        (r"^(?:go|scroll)\s+(?:back\s+)?to\s+(?:the\s+)?(?:top|start|beginning)(?:\s+of\s+(?:the\s+|this\s+)?(?:page|document|file))?$", "ctrl+home", "At the top."),
+        (r"^(?:go|scroll)\s+to\s+(?:the\s+)?(?:bottom|end)(?:\s+of\s+(?:the\s+|this\s+)?(?:page|document|file))?$", "ctrl+end", "At the end."),
+        (r"^(?:next\s+line|new\s+line|enter|press\s+(?:the\s+)?enter(?:\s+(?:key|button))?)$", "enter", "Pressed enter."),
+        (r"^(?:escape|cancel(?:\s+(?:it|this|that))?)$", "esc", "Pressed escape."),
+        (r"^(?:delete|remove)(?:\s+(?:it|this|that|the\s+selection|(?:this|the|the\s+selected)\s+(?:file|text|folder)))?$", "delete", "Pressed delete."),
+        (r"^(?:backspace|delete\s+(?:the\s+)?last\s+(?:letter|character))$", "backspace", "Deleted a letter."),
+        (r"^delete\s+(?:the\s+)?last\s+word$", "ctrl+backspace", "Deleted the last word."),
+        (r"^rename(?:\s+(?:it|this|(?:the|this)\s+(?:file|folder)))?$", "f2", "Type the new name."),
+        (r"^(?:make\s+(?:it|this|the\s+text)\s+)?bold$", "ctrl+b", "Bold."),
+        (r"^(?:make\s+(?:it|this|the\s+text)\s+)?italics?$", "ctrl+i", "Italic."),
+        (r"^underline(?:\s+(?:it|this|the\s+text))?$|^make\s+(?:it|this)\s+underlined?$", "ctrl+u", "Underlined."),
+        (r"^(?:reset\s+(?:the\s+)?zoom|(?:zoom\s+)?(?:normal|100\s*%?)\s+(?:zoom|size))$", "ctrl+0", "Normal size."),
+        (r"^(?:switch|change)\s+(?:the\s+)?(?:windows?|apps?)$|^(?:go\s+to\s+)?(?:the\s+)?(?:previous|last)\s+(?:window|app)$", "alt+tab", "Switched."),
+        (r"^show\s+(?:me\s+)?(?:all\s+)?(?:the\s+|my\s+)?(?:open\s+)?windows$|^task\s+view$", "win+tab", "Here are all windows."),
+        (r"^minimi[sz]e\s+(?:all|everything)(?:\s+(?:the\s+)?(?:windows|apps))?$|^(?:sab|saare?\s+windows?)\s+(?:band|minimi[sz]e)\s+(?:karo|kar\s*do)$", "win+d", "Here is the desktop."),
+        (r"^(?:snap|move|put)\s+(?:it|this|(?:the|this)\s+window)\s+(?:to\s+|on\s+)?(?:the\s+)?left(?:\s+(?:side|half))?$", "win+left", "On the left."),
+        (r"^(?:snap|move|put)\s+(?:it|this|(?:the|this)\s+window)\s+(?:to\s+|on\s+)?(?:the\s+)?right(?:\s+(?:side|half))?$", "win+right", "On the right."),
+        (r"^(?:take|capture)\s+(?:a\s+)?(?:screen\s*shot|screen)(?:\s+of\s+(?:the|my)\s+screen)?$|^screen\s*shot(?:\s+(?:lo|le\s*lo))?$", "win+printscreen", "Saved a screenshot in Pictures, Screenshots."),
+        (r"^(?:open|show)\s+(?:me\s+)?(?:the\s+|my\s+)?notifications?(?:\s+(?:center|centre|panel))?$", "win+n", "Here are your notifications."),
+        (r"^(?:open|show)\s+(?:me\s+)?(?:the\s+)?(?:quick\s+settings|action\s+cent(?:er|re))$", "win+a", "Quick settings."),
+        (r"^(?:open|show)\s+(?:me\s+)?(?:the\s+|my\s+)?clipboard(?:\s+history)?$", "win+v", "Your clipboard."),
     ]
     .into_iter()
     .map(|(phrase, keys, said)| (re(phrase), keys, said))
@@ -453,6 +517,7 @@ pub fn read(text: &str) -> Option<Intent> {
     let text = text.trim().replace('\u{2019}', "'");
     let text = POLITE.replace(&text, "");
     let text = text.trim().trim_end_matches(['.', '!', '?', ' ']);
+    let spoken = text;
     let text = AFTER.replace(text, "");
     let text = text.trim();
     let act = |line: String, said: String| Some(Intent::Act { line, said });
@@ -500,6 +565,14 @@ pub fn read(text: &str) -> Option<Intent> {
     if let Some(m) = TYPE.captures(text) {
         return act(format!("type \"{}\"", m[1].replace('\\', "\\\\").replace('"', "\\\"")), "Typed it.".into());
     }
+    static SEND: LazyLock<Regex> = LazyLock::new(|| re(r"^send(?:\s+(?:it|this|(?:the|this)\s+message))?$|^bhej\s*(?:do|o)$"));
+    if SEND.is_match(text) {
+        return act("press enter".into(), "Sent it with enter.".into());
+    }
+    static TAB: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:(?:go|switch)\s+to\s+)?tab\s+(?:number\s+)?([1-8])$"));
+    if let Some(m) = TAB.captures(text) {
+        return act(format!("press ctrl+{}", &m[1]), format!("Tab {}.", &m[1]));
+    }
     if let Some(m) = PRESS.captures(text) {
         let keys = m[1].replace(" plus ", "+").replace(' ', "+");
         // The plus key types "=" without shift; on a calculator it is a button.
@@ -512,6 +585,13 @@ pub fn read(text: &str) -> Option<Intent> {
     }
     if let Some(keys) = sum(text) {
         return Some(Intent::Sum(keys));
+    }
+    if let Some(m) = DICTATE.captures(spoken) {
+        let words = m.get(1).or(m.get(2)).map_or("", |w| w.as_str().trim());
+        if words.is_empty() || NOT_DICTATED.is_match(words) {
+            return None;
+        }
+        return act(format!("type \"{}\"", words.replace('\\', "\\\\").replace('"', "\\\"")), "Typed it.".into());
     }
     let plain = |name: &str| {
         let name = ARTICLE.replace(name, "");
@@ -578,6 +658,41 @@ mod tests {
         assert!(matches!(read("press ctrl s"), Some(Intent::Act { line, .. }) if line == "press ctrl+s"));
         assert_eq!(read("calculator band karo"), Some(Intent::Window { what: "close", app: "calculator".into() }));
         assert_eq!(read("close notepad"), Some(Intent::Window { what: "close", app: "notepad".into() }));
+    }
+
+    #[test]
+    fn does_all_kinds_of_things_in_any_app() {
+        let line = |said: &str| match read(said) {
+            Some(Intent::Act { line, .. }) => line,
+            other => format!("{other:?}"),
+        };
+        for (said, wanted) in [
+            ("Copy this", "press ctrl+c"), ("paste it here", "press ctrl+v"), ("Select all.", "press ctrl+a"), ("save it", "press ctrl+s"),
+            ("save the file", "press ctrl+s"), ("go to the top", "press ctrl+home"), ("scroll to the bottom", "press ctrl+end"),
+            ("Take a screenshot.", "press win+printscreen"), ("minimize everything", "press win+d"), ("move this window to the left", "press win+left"),
+            ("switch window", "press alt+tab"), ("delete this file", "press delete"), ("make it bold", "press ctrl+b"), ("send it", "press enter"),
+            ("go to tab 3", "press ctrl+3"), ("cancel", "press esc"), ("redo that", "press ctrl+y"), ("rename this file", "press f2"),
+            ("Type hello, how are you?", "type \"hello, how are you\""), ("type call me now", "type \"call me now\""), ("namaste likho", "type \"namaste\""),
+        ] {
+            assert_eq!(line(said), wanted, "{said}");
+            assert!(crate::winctl::parse_keys(wanted.trim_start_matches("press ")).is_ok() || wanted.starts_with("type"), "{wanted}");
+        }
+        let window = |what| Intent::Window { what, app: String::new() };
+        let brave = || Intent::Open("Brave".into());
+        for said in ["Open Brave minimize.", "Open Brave and minimize it", "Ok, open Brave, minimize"] {
+            assert_eq!(read_all(said), Some(vec![brave(), window("minimize")]), "{said}");
+        }
+        assert_eq!(read("Switch to Brave"), Some(brave()));
+        for said in ["In Notepad, type good morning", "open Notepad and type good morning", "open Notepad type good morning"] {
+            let steps = read_all(said).unwrap_or_default();
+            assert!(matches!(&steps[..], [Intent::Open(app), Intent::Act { line, .. }] if app == "Notepad" && line == "type \"good morning\""), "{said}: {steps:?}");
+        }
+        let steps = read_all("type hello and press enter").unwrap();
+        assert!(matches!(&steps[..], [Intent::Act { line: a, .. }, Intent::Act { line: b, .. }] if a == "type \"hello\"" && b == "press enter"), "{steps:?}");
+        for said in ["type a poem about rain", "type something nice in the chat", "delete all my old mails", "save the world from boredom", "send a message to Rahul",
+            "open the letter I wrote about closing the shop", "how do I copy a file"] {
+            assert_eq!(read_all(said), None, "{said}");
+        }
     }
 
     #[test]
