@@ -6,7 +6,7 @@ import { cn } from "@/lib/utils";
 
 const SUGGESTIONS = [
   { label: "What's open on my PC", prompt: "List the windows that are open on my desktop, then tell me what each app is." },
-  { label: "Today's tech news", prompt: "Open https://news.ycombinator.com in your browser and give me the five top stories with links." },
+  { label: "Today's tech news", prompt: "Open https://news.ycombinator.com in my browser and give me the five top stories with links." },
   { label: "Look in my workspace", prompt: "List the files in your workspace and tell me what each one is for." },
   { label: "Put the team to work", prompt: ":command[/team]{name=team} Plan how I can learn Rust in two weeks and save it as rust-plan.md in your workspace." },
   { label: "Ask three models", prompt: "Use the round table to ask several models: what is the best way to learn a language in three months? Then combine the answers." },

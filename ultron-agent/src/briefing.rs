@@ -158,6 +158,7 @@ pub async fn compose(app: &App) -> String {
     if !today.is_empty() {
         parts.push(format!("Reminders today: {}.", today.join(", ")));
     }
+    parts.extend(app.offers.today());
     parts.push(news.unwrap_or_else(|_| "The news could not be read.".into()));
     parts.join(" ")
 }

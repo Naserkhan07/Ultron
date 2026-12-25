@@ -36,6 +36,18 @@ const FIRST: [&str; 17] = [
 ];
 /// Very small models, and ones that always think for long.
 const LAST: [&str; 6] = ["flint", "muse-ember", "nano-omni", "toolcall", "lfm", "solar-mini"];
+/// Models that see, best first at pointing to an exact place in a picture. Tried
+/// with a screenshot whose true places are known (`brain::tests::live_points`):
+/// the first two hit 6 of 6 things, also boxes without any text; those named
+/// last are often hundreds of pixels off.
+const POINTS: [&str; 8] = [
+    "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash", "gemini", "gemma-4", "super-vl", "mimo-v2",
+];
+const POINTS_BADLY: [&str; 3] = ["qwen3.8", "glm-4.6v", "nano-omni"];
+/// Models that tell well what a sentence is about, the quickest first: the first
+/// was right every time, after 0.2 seconds (`brain::tests::live_about`). The
+/// usual quick model was wrong in 5 of 14.
+const SORTS: [&str; 3] = ["qwen3.8", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
 /// Not for chatting.
 const NEVER: [&str; 9] = ["lyria", "embed", "image", "tts", "whisper", "audio", "safety", "moderation", "rerank"];
 
@@ -249,6 +261,30 @@ impl Lineup {
         }
     }
 
+    /// The next model for a question about a picture, by how exactly it can
+    /// point at things. One that rests is only asked if none is ready.
+    pub fn next_to_see(&self, tried: &[ModelSlot]) -> Option<ModelSlot> {
+        let pace = self.pace.lock().unwrap().clone();
+        let now = Instant::now();
+        let resting = self.resting.lock().unwrap();
+        let pace = |s: &ModelSlot| pace.get(&key(&s.provider_id, &s.model)).map_or(0, |p| (p * 10.0) as u32);
+        // How long it still rests.
+        let rests = |s: &ModelSlot| [key(&s.provider_id, &s.model), key(&s.provider_id, "*")].iter().filter_map(|k| resting.get(k)).map(|t| t.saturating_duration_since(now)).max().unwrap_or_default();
+        let skill = |s: &ModelSlot| match POINTS_BADLY.iter().any(|n| s.model.contains(n)) {
+            true => POINTS.len() + 1,
+            // The first two are equally good; the quicker one is asked.
+            false => POINTS.iter().position(|n| s.model.contains(n)).unwrap_or(POINTS.len()).max(1),
+        };
+        self.line.lock().unwrap().iter().filter(|e| e.sees && !tried.contains(&e.slot)).map(|e| &e.slot).min_by_key(|s| (rests(s), skill(s), pace(s))).cloned()
+    }
+
+    /// Whether a model is one of the most exact and can be asked now.
+    fn is_exact(&self, slot: &ModelSlot) -> bool {
+        let resting = self.resting.lock().unwrap();
+        let ready = [key(&slot.provider_id, &slot.model), key(&slot.provider_id, "*")].iter().filter_map(|k| resting.get(k)).all(|until| *until <= Instant::now());
+        ready && POINTS[..2].iter().any(|n| slot.model.contains(n))
+    }
+
     /// Different models for a question to several.
     pub fn several(&self, count: usize, thinking: &Thinking) -> Vec<ModelSlot> {
         let family = |s: &ModelSlot| s.model.rsplit('/').next().unwrap_or_default().split('-').next().unwrap_or_default().to_lowercase();
@@ -290,7 +326,12 @@ impl Lineup {
             println!("{} {} takes only smaller requests; next model", slot.provider_id, slot.model);
             return;
         }
-        let (all, mut time) = rest(failure);
+        let (mut all, mut time) = rest(failure);
+        // Google counts for each model alone: one that is used up for today says
+        // nothing about the others.
+        if failure.status == Some(StatusCode::TOO_MANY_REQUESTS) && slot.provider_id.starts_with("google") {
+            all = false;
+        }
         // A small server falls asleep when nobody asks. The question wakes it,
         // so it is soon worth asking again.
         if failure.said == SLOW && self.line.lock().unwrap().iter().any(|e| e.own && e.slot == *slot) {
@@ -334,11 +375,16 @@ pub fn use_keys(app: &App) {
         let id = provider["id"].as_str().unwrap_or_default();
         let ready = app.providers.endpoint(id).is_ok_and(|e| e.api_key.is_some());
         let models = provider["free_models"].as_array().into_iter().flatten().filter(|_| ready);
-        app.lineup.set(id, models.map(|m| Entry {
-            slot: ModelSlot { provider_id: id.into(), model: m["id"].as_str().unwrap_or_default().into() },
-            sees: m["sees"] == true,
-            own: false,
-        }).collect());
+        let entry = |model: &str, sees| Entry { slot: ModelSlot { provider_id: id.into(), model: model.into() }, sees, own: false };
+        let mut models: Vec<Entry> = models.map(|m| entry(m["id"].as_str().unwrap_or_default(), m["sees"] == true)).collect();
+        // What has become free there since.
+        for model in app.offers.models_at(provider["base_url"].as_str().filter(|_| ready).unwrap_or_default()) {
+            let lower = model.to_lowercase();
+            if !NEVER.iter().chain(&LAST).any(|n| lower.contains(n)) && !models.iter().any(|m| m.slot.model == model) {
+                models.push(entry(&model, false));
+            }
+        }
+        app.lineup.set(id, models);
     }
     app.lineup.line.lock().unwrap().retain(|e| !e.own);
     for server in own_servers(app) {
@@ -521,6 +567,73 @@ pub async fn ask(app: &App, first: Option<ModelSlot>, messages: Value) -> Result
     Err(app.lineup.excuse(last.as_ref()))
 }
 
+/// A quick judgement on a sentence. None if no model good at that answers soon.
+pub async fn sort(app: &App, messages: &Value) -> Option<String> {
+    for name in SORTS {
+        let ready = |s: &ModelSlot| {
+            let resting = app.lineup.resting.lock().unwrap();
+            [key(&s.provider_id, &s.model), key(&s.provider_id, "*")].iter().filter_map(|k| resting.get(k)).all(|until| *until <= Instant::now())
+        };
+        let slot = app.lineup.line.lock().unwrap().iter().map(|e| e.slot.clone()).find(|s| s.model.contains(name) && ready(s));
+        let Some(slot) = slot else { continue };
+        match tokio::time::timeout(Duration::from_millis(2_500), answer(app, &slot, messages)).await {
+            Ok(Ok(text)) => return Some(text),
+            Ok(Err(failure)) => app.lineup.failed(&slot, &failure),
+            Err(_) => {}
+        }
+    }
+    None
+}
+
+/// An answer about a picture. The most exact two models are equally good, and
+/// either can take ten times as long as usual: the second is asked soon after the
+/// first, and the quicker answer counts. If both are slow, the next is asked
+/// too. `tried` gets all that were asked. None if no model that sees is left.
+pub async fn look(app: &App, messages: &Value, tried: &mut Vec<ModelSlot>) -> Option<(ModelSlot, String)> {
+    use futures_util::StreamExt as _;
+    const SEES: Duration = Duration::from_secs(25);
+    // Most answers come after one to two seconds; one that does not is often slow
+    // by many, while the next model answers at once.
+    const PATIENCE: Duration = Duration::from_millis(2_800);
+    const SOON: Duration = Duration::from_millis(1_200);
+    let mut asked = futures_util::stream::FuturesUnordered::new();
+    let mut waiting: Vec<(ModelSlot, Instant)> = Vec::new();
+    loop {
+        let next = if asked.len() < 3 { app.lineup.next_to_see(tried) } else { None };
+        let more = next.is_some();
+        if let Some(slot) = next {
+            tried.push(slot.clone());
+            waiting.push((slot.clone(), Instant::now()));
+            asked.push(async move {
+                let since = Instant::now();
+                let said = tokio::time::timeout(SEES, answer(app, &slot, messages)).await.unwrap_or_else(|_| Err(Failure::new(SLOW)));
+                (slot, said, since.elapsed())
+            });
+        } else if asked.is_empty() {
+            return None;
+        }
+        let both = waiting.len() == 1 && app.lineup.next_to_see(tried).is_some_and(|n| app.lineup.is_exact(&n));
+        let patience = if both { SOON } else { PATIENCE };
+        tokio::select! {
+            Some((slot, said, took)) = asked.next() => match said {
+                Ok(text) => {
+                    app.lineup.measured(&slot, took.as_secs_f32());
+                    // One that was overtaken is asked later the next time.
+                    for (other, since) in waiting.iter().filter(|(w, _)| *w != slot) {
+                        app.lineup.measured(other, since.elapsed().as_secs_f32());
+                    }
+                    return Some((slot, text));
+                }
+                Err(failure) => {
+                    waiting.retain(|(w, _)| *w != slot);
+                    app.lineup.failed(&slot, &failure);
+                }
+            },
+            () = tokio::time::sleep(patience), if more => {}
+        }
+    }
+}
+
 async fn answer(app: &App, slot: &ModelSlot, messages: &Value) -> Result<String, Failure> {
     let endpoint = app.providers.endpoint_for(slot).map_err(|e| Failure::new(e.to_string()))?;
     let response = thinking::send(app, slot, json!({"model": slot.model, "messages": messages})).await?;
@@ -547,6 +660,19 @@ mod tests {
 
     fn refused(status: u16, said: &str) -> Failure {
         Failure { status: StatusCode::from_u16(status).ok(), said: said.into(), wait: None }
+    }
+
+    #[test]
+    fn a_used_up_google_model_does_not_stop_the_others() {
+        let line = lineup(vec![entry("google-free", "gemini-3.8-flash", true), entry("google-free", "gemini-3.5-flash-lite", true), entry("openrouter", "a/x:free", true), entry("openrouter", "a/y:free", true)]);
+        let slot = |p: &str, m: &str| ModelSlot { provider_id: p.into(), model: m.into() };
+        let day = refused(429, "Quota exceeded: requests per day, limit: 20, model: gemini-3.8-flash");
+        line.failed(&slot("google-free", "gemini-3.8-flash"), &day);
+        assert!(line.is_exact(&slot("google-free", "gemini-3.5-flash-lite")));
+        assert_eq!(line.next_to_see(&[]).unwrap().model, "gemini-3.5-flash-lite");
+        // Where the account is counted, all of it rests.
+        line.failed(&slot("openrouter", "a/x:free"), &day);
+        assert!(line.resting.lock().unwrap().contains_key(&key("openrouter", "*")));
     }
 
     #[test]
@@ -658,6 +784,26 @@ mod tests {
         assert!(!rest(&refused(404, "No endpoints")).0 && rest(&refused(402, "credits")).0);
         let asked = Failure { wait: Some(Duration::from_secs(10 * 86400)), ..refused(429, "free-models-per-day") };
         assert_eq!(rest(&asked).1, Duration::from_secs(86400));
+    }
+
+    #[test]
+    fn asks_the_one_that_points_best() {
+        let line = Lineup::open(std::env::temp_dir().join("ultron-no-such-lineup.json"));
+        line.set("groq", vec![entry("groq", "qwen/qwen3.8-27b", true)]);
+        line.set("google-free", vec![entry("google-free", "gemini-3.1-flash-lite", true), entry("google-free", "gemini-3.5-flash-lite", true)]);
+        line.set("x", vec![entry("x", "blind", false), entry("x", "new-one", true)]);
+        let mut tried = Vec::new();
+        while let Some(slot) = line.next_to_see(&tried) {
+            tried.push(slot);
+        }
+        assert_eq!(tried.iter().map(|s| s.model.as_str()).collect::<Vec<_>>(), ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "new-one", "qwen/qwen3.8-27b"]);
+        line.failed(&tried[0], &Failure { status: Some(StatusCode::TOO_MANY_REQUESTS), said: String::new(), wait: None });
+        assert_eq!(line.next_to_see(&[]).unwrap().model, "gemini-3.1-flash-lite");
+        // All rest: better one of them than one that sees nothing.
+        for slot in &tried[1..] {
+            line.failed(slot, &Failure { status: Some(StatusCode::TOO_MANY_REQUESTS), said: String::new(), wait: None });
+        }
+        assert!(line.next_to_see(&[]).is_some() && line.next_to_see(&tried).is_none());
     }
 
     #[test]

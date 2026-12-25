@@ -1,99 +1,16 @@
 import type { FaceState } from "./face";
+import {
+  beat, beside, both, chest, clamp01, during, ear, front, hand, pointing, popped, rest, shut, wave,
+  type Build, type Move, type Pose, type Side,
+} from "./face-pose";
+import { GAMES } from "./moves-games";
+import { WONDERS } from "./moves-wonders";
+import { WORK } from "./moves-work";
+import type { Piece } from "./skin-parts";
 
-/** The sizes of the character being drawn, in units from the middle of its head. */
-export type Build = {
-  /** Half the head's width and height. */
-  wide: number;
-  half: number;
-  eyeX: number;
-  eyeY: number;
-  /** Where the neck meets the body. */
-  top: number;
-  shoulderX: number;
-  shoulderY: number;
-};
+export type { Build, Pose } from "./face-pose";
 
-type Arm = {
-  /** 0 down and out of sight, 1 raised. */
-  up: number;
-  /** The middle of the hand. x runs outwards from the middle of the body. */
-  x: number;
-  y: number;
-  /** How far the fingers lean towards the head, in radians. */
-  lean: number;
-  /** 0 an open hand, 1 a fist. */
-  curl: number;
-  /** 1 keeps the first finger out of a fist, or the thumb. */
-  point: number;
-  thumb: number;
-  /** 1 in front of the head, 0 behind it. */
-  front: number;
-};
-
-/** Added to what the face does by itself. All zero, or one for the eyes, is at rest. */
-export type Pose = {
-  /** The head: to the right, down, and tipped to the right. */
-  turn: number;
-  nod: number;
-  roll: number;
-  /** The whole figure: moved, leaning to the right, and stretched. */
-  x: number;
-  y: number;
-  lean: number;
-  tall: number;
-  /** Where the eyes look, -1 to 1, how far each is open, and their size. */
-  lookX: number;
-  lookY: number;
-  openLeft: number;
-  openRight: number;
-  eyes: number;
-  /** A magnifying glass in the right hand. */
-  glass: number;
-  left: Arm;
-  right: Arm;
-};
-
-const arm = (): Arm => ({ up: 0, x: 0, y: 0, lean: 0, curl: 0, point: 0, thumb: 0, front: 0 });
-const rest = (): Pose => ({
-  turn: 0, nod: 0, roll: 0, x: 0, y: 0, lean: 0, tall: 0,
-  lookX: 0, lookY: 0, openLeft: 1, openRight: 1, eyes: 1, glass: 0,
-  left: arm(), right: arm(),
-});
-
-type Side = "left" | "right";
-type Move = {
-  /** How long it lasts, in seconds. */
-  lasts: number;
-  /** Sets the pose `t` seconds in. `near` is a side picked at random, `far` the other one, and `way` is 1 when `near` is the right. */
-  play: (p: Pose, t: number, b: Build, near: Side, far: Side, way: number) => void;
-};
-
-const wave = (t: number, perSecond: number, late = 0) => Math.sin((t * perSecond - late) * 2 * Math.PI);
-const during = (t: number, from: number, to: number) => t >= from && t < to;
-/** A quick there and back, `long` seconds from `at`. */
-const beat = (t: number, at: number, long = 0.4) => (during(t, at, at + long) ? Math.sin(((t - at) / long) * Math.PI) : 0);
-
-function hand(p: Pose, side: Side, x: number, y: number, lean = 0, how: Partial<Arm> = {}) {
-  Object.assign(p[side], { up: 1, x, y, lean, curl: 0, point: 0, thumb: 0, front: 0 }, how);
-}
-const both = (p: Pose, x: number, y: number, lean = 0, how: Partial<Arm> = {}) => {
-  hand(p, "left", x, y, lean, how);
-  hand(p, "right", x, y, lean, how);
-};
-const shut = (p: Pose, open = 0) => {
-  p.openLeft = open;
-  p.openRight = open;
-};
-const front = { front: 1 };
-const pointing = { curl: 1, point: 1 };
-
-const ear = (p: Pose, b: Build, side: Side, t: number) =>
-  hand(p, side, b.wide + 0.055, 0.005 + 0.004 * wave(t, 0.4), 0.2 + 0.05 * wave(t, 0.35));
-/** How far out a hand is when it is held beside the body. */
-const beside = (b: Build) => b.shoulderX + 0.13;
-const chest = (b: Build) => b.top - 0.13;
-
-export const MOVES = {
+const PLAIN = {
   // At rest, with nothing to do.
   wave: {
     lasts: 2.6,
@@ -660,31 +577,41 @@ export const MOVES = {
   },
 } satisfies Record<string, Move>;
 
+/** Every move Ultron can make. */
+export const MOVES = { ...PLAIN, ...GAMES, ...WONDERS, ...WORK };
 export type MoveName = keyof typeof MOVES;
 
 const IDLE: MoveName[] = [
   "wave", "stretch", "yawn", "lookAround", "peek", "hop", "dance", "doze", "wink", "scratchHead", "shrug", "rollNeck", "rubEyes",
   "checkWatch", "salute", "thumbsUp", "clap", "flex", "hum", "countFingers", "peekaboo", "lookAtHand", "robot", "knock",
   "crossArms", "blowKiss", "rollEyes", "headphones",
+  ...(Object.keys({ ...GAMES, ...WONDERS }) as MoveName[]),
 ];
-const EARS: MoveName[] = ["cupEar", "cupEarLeaning", "cupBothEars", "cupEarNodding", "listenClosely"];
+const EARS: MoveName[] = ["cupEar", "cupEarLeaning", "cupBothEars", "cupEarNodding", "listenClosely", "earTrumpet", "soundWaves", "tinCan"];
 
 /** What it does in each state, and the shortest and longest rest between two moves in seconds. */
 export const PLAYS: Record<FaceState, { moves: MoveName[]; rest: [number, number] }> = {
   idle: { moves: IDLE, rest: [0.8, 2.4] },
   listen: { moves: EARS, rest: [0, 0] },
-  think: { moves: ["holdChin", "tapTemple", "ponder", "drumFingers", "scratchHead", "idea", "countFingers"], rest: [0.2, 0.8] },
-  speak: { moves: ["explain", "makePoint", "offerHand", "oneThenOther", "handOnHeart", "size", "shrug", "countFingers"], rest: [0.2, 1] },
-  tool: { moves: ["type", "pressButtons", "write", "conduct", "drag", "wipeBrow"], rest: [0, 0.3] },
-  look: { moves: ["shadeEyes", "magnify", "readLines", "binoculars", "leanIn", "pointAtScreen"], rest: [0, 0.3] },
-  ask: { moves: ["raiseHand", "pleadingHands"], rest: [0.5, 1.2] },
+  think: { moves: ["holdChin", "tapTemple", "ponder", "drumFingers", "scratchHead", "idea", "countFingers", "lightBulb", "thoughtCloud", "scales", "connectDots", "flipPages"], rest: [0.2, 0.8] },
+  speak: { moves: ["explain", "makePoint", "offerHand", "oneThenOther", "handOnHeart", "size", "shrug", "countFingers", "megaphone", "speechBubble", "barChart", "drawInAir"], rest: [0.2, 1] },
+  tool: { moves: ["type", "pressButtons", "write", "conduct", "drag", "wipeBrow", "laptop", "holoPanels", "hammer", "gears", "stampPapers"], rest: [0, 0.3] },
+  look: { moves: ["shadeEyes", "magnify", "readLines", "binoculars", "leanIn", "pointAtScreen", "radar", "takePhoto", "flashlight"], rest: [0, 0.3] },
+  ask: { moves: ["raiseHand", "pleadingHands", "questionSign"], rest: [0.5, 1.2] },
   wake: { moves: ["wave"], rest: [2, 3] },
-  success: { moves: ["cheer", "thumbsUp", "clap"], rest: [2, 3] },
-  error: { moves: ["facepalm", "shrug"], rest: [1.5, 3] },
+  success: { moves: ["cheer", "thumbsUp", "clap", "trophy", "bigCheck", "partyPopper"], rest: [2, 3] },
+  error: { moves: ["facepalm", "shrug", "rainCloud", "shortCircuit"], rest: [1.5, 3] },
 };
 
 /** Seconds without a word from you before it fills the wait with its idle moves, in between listening. */
 const QUIET = 9;
+
+/** Seconds until the things of a move are there, are gone at its end, and are gone when something else comes up. */
+const COMES = 0.3;
+const GOES = 0.22;
+const DROPS = 0.16;
+/** Half a turn is as far as it turns back: whole turns are done with. */
+const unwound = (from: number, to: number) => from - 2 * Math.PI * Math.round((from - to) / (2 * Math.PI));
 
 /** Picks moves that fit what Ultron is doing, and runs from one to the next without a jump. */
 export function createMoves(random = Math.random) {
@@ -696,19 +623,26 @@ export function createMoves(random = Math.random) {
   let wait = 1;
   let quiet = 0;
   let lately: MoveName[] = [];
+  // The things of the move, and those of one that was broken off.
+  let held: { piece: Piece; grown: number }[] = [];
+  let dropped: typeof held = [];
+  let dropping = 0;
 
   const start = (next: MoveName) => {
+    dropped = held;
+    dropping = 1;
+    held = [];
     name = next;
     time = 0;
     near = random() < 0.5 ? "left" : "right";
-    lately = [...lately.slice(-60), next];
+    lately = [...lately.slice(-90), next];
   };
   const pick = () => {
     const last = lately[lately.length - 1];
     const bored = state === "listen" && quiet > QUIET && !(last && IDLE.includes(last));
     const among = bored ? IDLE : PLAYS[state].moves;
-    // None of the last few again: half of a short list, twenty of the idle ones.
-    const keep = Math.min(20, Math.floor(among.length * (among.length > 20 ? 0.75 : 0.5)));
+    // None of the last few again: half of a short list, sixty of the idle ones.
+    const keep = Math.min(60, Math.floor(among.length * (among.length > 20 ? 0.75 : 0.5)));
     const used = keep ? lately.filter((n) => among.includes(n)).slice(-keep) : [];
     const free = among.filter((n) => !used.includes(n));
     start(free[Math.floor(random() * free.length)]!);
@@ -729,11 +663,12 @@ export function createMoves(random = Math.random) {
     /** Does one move now. */
     play: start,
     /** The pose `dt` seconds on. */
-    step(dt: number, build: Build): Pose {
+    step(dt: number, build: Build) {
       quiet += dt;
       time += dt;
       if (name && time >= MOVES[name].lasts) {
         name = undefined;
+        held = [];
         const [least, most] = PLAYS[state].rest;
         wait = least + random() * (most - least);
       }
@@ -746,9 +681,16 @@ export function createMoves(random = Math.random) {
         goal[side].front = pose[side].front;
       }
       if (name) (MOVES[name] as Move).play(goal, time, build, near, near === "left" ? "right" : "left", near === "right" ? 1 : -1);
+      const there = name ? popped(time / COMES) * clamp01((MOVES[name].lasts - time) / GOES) : 0;
+      held = goal.things.map((piece) => ({ piece, grown: there }));
+      dropping = Math.max(0, dropping - dt / DROPS);
+      const laid = dropping ? [...dropped.map(({ piece, grown }) => ({ piece, grown: grown * dropping })), ...held] : held;
+
+      pose.spin = unwound(pose.spin, goal.spin);
+      pose.flip = unwound(pose.flip, goal.flip);
       // Everything runs after its goal, so one move melts into the next.
       const follow = (now: Record<string, unknown>, to: Record<string, unknown>, rate: number) => {
-        const share = 1 - Math.exp(-dt * rate);
+        const share = goal.cut ? 1 : 1 - Math.exp(-dt * rate);
         for (const key of Object.keys(now)) {
           const value = now[key];
           if (typeof value === "number") now[key] = value + ((to[key] as number) - value) * share;
@@ -759,7 +701,10 @@ export function createMoves(random = Math.random) {
         follow(pose[side], goal[side], 12);
         pose[side].front = goal[side].front;
       }
-      return pose;
+      // Things and figures that leave the picture run out at its edges.
+      const strays = Math.abs(pose.x) + Math.max(0, -pose.y) + Math.abs(Math.sin(pose.flip / 2)) + Math.max(0, pose.size - 1);
+      const edges = clamp01(Math.max(5 * strays - 0.5, laid.length ? laid[laid.length - 1]!.grown : 0));
+      return { ...pose, laid, edges };
     },
   };
 }

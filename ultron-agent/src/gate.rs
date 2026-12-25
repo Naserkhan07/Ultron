@@ -12,6 +12,8 @@ use regex::Regex;
 pub enum What {
     Delete,
     Pay,
+    /// Writing to a person.
+    Message,
 }
 
 impl What {
@@ -22,7 +24,16 @@ impl What {
         static PAY: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?i)\b(pay|paying|payment|buy|buying|purchase|order|check ?out|book|subscribe|transfer|send money|kharid\w*|recharge)\b|खरीद|भुगतान").unwrap()
         });
+        static MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"(?i)\b(send\w*|messag\w*|msg|dm|text|tell|mail|e-?mail|forward|share|post|chat|repl(?:y|ies)|respond|answer|invite|ping|ask|say\b.*\bto|",
+                r"type|typing|write|writing|enter|paste|fill|search|find|bhej\w*|bol\w*|bata\w*|likh\w*|puch\w*|pooch\w*)\b|भेज|बोल|बता|लिख|पूछ|मैसेज|संदेश"
+            )).unwrap()
+        });
+        // "Save it as reply to my greeting" is about Ultron, not about a chat.
+        static ABOUT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:as|in)\s+(?:an?\s+|the\s+|my\s+|your\s+)?(?:reply|answer|response|message)\b").unwrap());
         match self {
+            Self::Message => MESSAGE.is_match(&ABOUT.replace_all(said, " ")),
             Self::Delete => DELETE.is_match(said),
             Self::Pay => PAY.is_match(said),
         }
@@ -32,6 +43,7 @@ impl What {
         let what = match self {
             Self::Delete => "delete anything",
             Self::Pay => "buy or pay anything",
+            Self::Message => "write to anybody",
         };
         format!("not done: the user did not ask to {what}. Do not try another way; tell them what is left")
     }
@@ -80,6 +92,15 @@ impl Place {
         self.app.to_lowercase().starts_with("ultron") || self.title == "Ultron" || self.title.starts_with("Ultron - ")
     }
 
+    /// Whether other people read what is typed here.
+    fn is_messenger(&self) -> bool {
+        static APP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)^(ms-teams|teams|whatsapp|slack|telegram|discord|outlook|olk|skype|signal)(\.root)?(\.exe)?$").unwrap());
+        static SITE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)(?:^(?:\(\d+\)\s*)?|[|\u{2013}\u{2014}-]\s*)(?:microsoft teams|whatsapp|slack|telegram|discord|messenger|gmail|outlook)(?:\s+web)?\s*(?:$|[|\u{2013}\u{2014}-])").unwrap()
+        });
+        APP.is_match(&self.app) || SITE.is_match(&self.title)
+    }
+
     fn is_terminal(&self) -> bool {
         TERMINAL.is_match(&self.app)
     }
@@ -93,11 +114,14 @@ pub fn write(place: &Place, field: &str) -> Verdict {
     if place.is_terminal() {
         return Verdict::Refuse("commands are not typed into a terminal; use execute_shell_command, which the user can check");
     }
+    if place.is_messenger() && !SEARCH.is_match(field) {
+        return Verdict::IfTold(What::Message);
+    }
     Verdict::Allow
 }
 
-/// Enter in a field of a web page: `field` is what the field calls itself,
-/// `buttons` what the buttons of its form say.
+/// Enter on a web page: `field` is the field last written in, `buttons` what
+/// the buttons on the page say.
 pub fn enter_on_page(field: &str, buttons: &str) -> Verdict {
     if MONEY.is_match(buttons) && !SEARCH.is_match(field) { Verdict::IfTold(What::Pay) } else { Verdict::Allow }
 }
@@ -188,6 +212,23 @@ mod tests {
         assert_eq!(keys(&place("explorer.exe", "Downloads"), "delete"), Verdict::IfTold(What::Delete));
         assert!(What::Delete.is_in("Delete this file") && What::Delete.is_in("isko hatao") && What::Pay.is_in("yes, buy it"));
         assert!(!What::Delete.is_in("Summarise this page") && !What::Pay.is_in("Open my mails and read them"));
+    }
+
+    #[test]
+    fn writes_to_people_only_if_the_user_said_so() {
+        let teams = place("ms-teams.exe", "Chat | Asha | Microsoft Teams");
+        assert_eq!(write(&teams, "Type a message"), Verdict::IfTold(What::Message));
+        assert_eq!(write(&place("brave.exe", "(3) WhatsApp - Brave"), ""), Verdict::IfTold(What::Message));
+        assert_eq!(write(&place("chrome.exe", "Inbox (2) - Gmail - Google Chrome"), "Message Body"), Verdict::IfTold(What::Message));
+        assert_eq!(write(&teams, "Search"), Verdict::Allow);
+        assert_eq!(write(&place("brave.exe", "Connect WhatsApp to the shop < Work Items - Brave"), "Title"), Verdict::Allow);
+        for asks in ["send hello to Asha", "tell Asha I am late", "reply to Asha that it is fine", "message her good morning", "type hello", "Asha ko bolo main aa raha hoon", "say thanks to Ravi", "write a mail to the team"] {
+            assert!(What::Message.is_in(asks), "{asks}");
+        }
+        // This one was typed into a colleague's chat.
+        for other in ["save wa alaikum assalam as reply  to my assalamualaikum", "just save tht in memory", "open Teams", "create a work item named falcon"] {
+            assert!(!What::Message.is_in(other), "{other}");
+        }
     }
 
     #[test]

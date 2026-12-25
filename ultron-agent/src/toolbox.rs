@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, fs, path::PathBuf, sync::Mutex};
 
 use serde_json::{Value, json};
 
-use crate::{App, agents, browser, draw, own, pilot, team, tools, vision, screencheck};
+use crate::{App, agents, draw, own, pilot, team, tools, vision, screencheck};
 
 pub struct Toolbox {
     path: PathBuf,
@@ -42,7 +42,6 @@ pub fn all(app: &App) -> Vec<Value> {
     list.extend(agents::definitions());
     list.push(team::definition());
     list.extend(own::definitions());
-    list.extend(browser::definitions());
     list.push(draw::definition());
     list.push(vision::definition());
     list.push(vision::live_definition());
@@ -56,20 +55,13 @@ pub fn all(app: &App) -> Vec<Value> {
 
 pub const MORE: &str = "more_tools";
 
-/// The few tools for something spoken. `say` saves asking the model once more
-/// only to hear that it is done.
+/// The few tools for something spoken.
 pub fn brief(app: &App) -> Value {
     // Saving a note waits for a yes, and what was misheard is easily taken for one.
     const FEW: [&str; 6] = [pilot::OPEN, pilot::ACT, pilot::LOOK, "web_search", own::REMINDER, own::CARE];
     let mut list: Vec<Value> = all(app).into_iter().filter(|d| FEW.contains(&name(d)) && app.toolbox.is_on(name(d))).collect();
-    for tool in &mut list {
-        if [pilot::OPEN, pilot::ACT].contains(&name(tool)) {
-            tool["function"]["parameters"]["properties"]["say"] = json!({"type": "string",
-                "description": "Only if this call completes all that was asked: the short sentence to say to the user then. Leave it out if you must see the result first."});
-        }
-    }
     list.push(json!({"type": "function", "function": {"name": MORE,
-        "description": "Get all other tools: work inside websites, files and folders, shell commands, drawing, taking and watching screenshots, \
+        "description": "Get all other tools: files and folders, shell commands, drawing, taking and watching screenshots, \
             saving and finding notes, routines, the briefing, the agent team for large work. Call it at once if the task needs any of these.",
         "parameters": {"type": "object", "properties": {}}}}));
     json!(list)
@@ -81,7 +73,6 @@ pub fn name(definition: &Value) -> &str {
 
 fn group(name: &str) -> &'static str {
     match name {
-        _ if browser::is_browser_tool(name) => "Browser",
         "web_search" | "web_fetch" => "Web",
         _ if pilot::is_pilot_tool(name) || name == draw::NAME || vision::is_vision_tool(name) || name == vision::LIVE || name == screencheck::WATCH => "This PC",
         _ if own::is_own(name) => "Everyday",
@@ -112,11 +103,11 @@ mod tests {
     fn remembers_what_is_off() {
         let path = std::env::temp_dir().join(format!("ultron-toolbox-{}.json", uuid::Uuid::new_v4()));
         let toolbox = Toolbox::open(path.clone());
-        assert!(toolbox.is_on("browser"));
-        toolbox.set("browser", false).unwrap();
-        assert!(!Toolbox::open(path.clone()).is_on("browser"));
-        toolbox.set("browser", true).unwrap();
-        assert!(Toolbox::open(path.clone()).is_on("browser"));
+        assert!(toolbox.is_on("draw"));
+        toolbox.set("draw", false).unwrap();
+        assert!(!Toolbox::open(path.clone()).is_on("draw"));
+        toolbox.set("draw", true).unwrap();
+        assert!(Toolbox::open(path.clone()).is_on("draw"));
         fs::remove_file(path).unwrap();
     }
 }

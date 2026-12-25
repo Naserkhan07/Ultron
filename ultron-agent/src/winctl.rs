@@ -59,6 +59,11 @@ pub fn state(id: &str) -> Option<(bool, [i32; 4])> {
     native::state(id)
 }
 
+/// How much larger than usual things are drawn in a window: 1.5 at 150%.
+pub fn scale(id: &str) -> f64 {
+    native::scale(id)
+}
+
 /// Whether a window always stays above the others, like the small one of a
 /// meeting: it is on top without being what the user works in.
 pub fn floats(id: &str) -> bool {
@@ -106,9 +111,25 @@ pub async fn window(id: &str, what: &str) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// The windows a person can see or bring up, from the top down. Windows itself
+/// tells them in a moment; a program started for it took a tenth of a second.
+pub fn windows() -> Vec<crate::desktop::Window> {
+    native::windows()
+}
+
 /// The window that holds the icons of the desktop.
 pub fn desktop() -> Option<String> {
     native::desktop()
+}
+
+/// Whether the taskbar is what a click there reaches.
+pub fn is_taskbar(x: i32, y: i32) -> bool {
+    native::is_taskbar(x, y)
+}
+
+/// Where the taskbar of the screen a window is on can be seen.
+pub fn taskbar(id: &str) -> Option<(i32, i32, i32, i32)> {
+    native::taskbar(id)
 }
 
 /// Whether nothing covers the desktop at this place.
@@ -160,7 +181,9 @@ pub use native::handle;
 #[cfg(windows)]
 mod native {
     use serde_json::Value;
-    use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::core::HSTRING;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
         MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
@@ -168,11 +191,14 @@ mod native {
         MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindowRect, IsIconic,
+        FindWindowW, GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindowRect, IsIconic,
         IsWindow, IsWindowVisible, IsZoomed, PostMessageW, WindowFromPoint, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SetCursorPos,
         SetForegroundWindow, ShowWindow, WM_CLOSE,
     };
     use super::{Click, parse_keys};
+
+    /// The main screen's, and those of further screens.
+    const TASKBARS: [&str; 2] = ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
 
     /// The window behind an id like `w-262954`.
     pub fn handle(id: &str) -> Result<HWND, String> {
@@ -181,7 +207,62 @@ mod native {
         if unsafe { IsWindow(Some(hwnd)) }.as_bool() { Ok(hwnd) } else { Err("that window is gone".into()) }
     }
 
+    pub fn windows() -> Vec<crate::desktop::Window> {
+        use windows::Win32::{Foundation::CloseHandle, Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute}, UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId}};
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+        use windows::core::{BOOL, PWSTR};
+
+        unsafe extern "system" fn each(hwnd: HWND, to: LPARAM) -> BOOL {
+            unsafe {
+                let all = &mut *(to.0 as *mut Vec<HWND>);
+                let mut hidden = 0u32;
+                let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut hidden).cast(), 4);
+                if IsWindowVisible(hwnd).as_bool() && hidden == 0 {
+                    all.push(hwnd);
+                }
+            }
+            BOOL(1)
+        }
+        fn program(id: u32) -> String {
+            unsafe {
+                let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) else { return String::new() };
+                let mut path = [0u16; 1024];
+                let mut length = path.len() as u32;
+                let read = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(path.as_mut_ptr()), &mut length);
+                let _ = CloseHandle(process);
+                read.map(|()| String::from_utf16_lossy(&path[..length as usize]).rsplit('\\').next().unwrap_or_default().to_string()).unwrap_or_default()
+            }
+        }
+        let mut all: Vec<HWND> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(Some(each), LPARAM(&raw mut all as isize));
+            let front = GetForegroundWindow();
+            all.into_iter().filter_map(|hwnd| {
+                let mut title = [0u16; 512];
+                let length = GetWindowTextW(hwnd, &mut title).max(0) as usize;
+                let title = String::from_utf16_lossy(&title[..length]);
+                let mut class = [0u16; 64];
+                let length = GetClassNameW(hwnd, &mut class).max(0) as usize;
+                if title.trim().is_empty() || ["Progman", "WorkerW"].contains(&String::from_utf16_lossy(&class[..length]).as_str()) {
+                    return None;
+                }
+                let (mut at, mut process) = (RECT::default(), 0);
+                GetWindowRect(hwnd, &mut at).ok()?;
+                GetWindowThreadProcessId(hwnd, Some(&mut process));
+                Some(crate::desktop::Window {
+                    id: format!("w-{}", hwnd.0 as isize),
+                    app: program(process),
+                    title,
+                    front: hwnd == front,
+                    minimized: IsIconic(hwnd).as_bool(),
+                    bounds: [at.left, at.top, at.right - at.left, at.bottom - at.top].map(f64::from),
+                })
+            }).collect()
+        }
+    }
+
     pub fn raise(id: &str) -> Result<(), String> {
+        use windows::Win32::{System::Threading::{AttachThreadInput, GetCurrentThreadId}, UI::WindowsAndMessaging::{BringWindowToTop, GetWindowThreadProcessId}};
         let hwnd = handle(id)?;
         unsafe {
             if IsIconic(hwnd).as_bool() {
@@ -195,10 +276,21 @@ mod native {
             // foreground; a tap of Alt counts as that.
             press(&[0x12])?;
             let _ = SetForegroundWindow(hwnd);
-            for _ in 0..10 {
+            for round in 0..10 {
                 std::thread::sleep(std::time::Duration::from_millis(50));
-                if GetForegroundWindow() == hwnd {
+                let front = GetForegroundWindow();
+                if front == hwnd {
                     return Ok(());
+                }
+                // Refused: ask as if from the program that is in front.
+                if round == 3 {
+                    let (theirs, ours) = (GetWindowThreadProcessId(front, None), GetCurrentThreadId());
+                    let joined = theirs != 0 && AttachThreadInput(ours, theirs, true).as_bool();
+                    let _ = BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                    if joined {
+                        let _ = AttachThreadInput(ours, theirs, false);
+                    }
                 }
             }
         }
@@ -211,6 +303,11 @@ mod native {
         let mut at = windows::Win32::Foundation::RECT::default();
         unsafe { GetWindowRect(hwnd, &mut at) }.ok()?;
         Some((unsafe { GetForegroundWindow() } == hwnd, [at.left, at.top, at.right, at.bottom]))
+    }
+
+    pub fn scale(id: &str) -> f64 {
+        let dpi = handle(id).map_or(0, |hwnd| unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) });
+        if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 }
     }
 
     pub fn floats(id: &str) -> bool {
@@ -383,10 +480,40 @@ mod native {
         (!hwnd.is_invalid()).then(|| format!("w-{}", hwnd.0 as isize))
     }
 
-    pub fn is_desktop(x: i32, y: i32) -> bool {
+    fn class_at(x: i32, y: i32) -> String {
         let mut name = [0u16; 64];
         let length = unsafe { GetClassNameW(GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT), &mut name) } as usize;
-        ["Progman", "WorkerW"].contains(&String::from_utf16_lossy(&name[..length]).as_str())
+        String::from_utf16_lossy(&name[..length])
+    }
+
+    pub fn is_desktop(x: i32, y: i32) -> bool {
+        ["Progman", "WorkerW"].contains(&class_at(x, y).as_str())
+    }
+
+    /// Whether the taskbar is what a click there reaches.
+    pub fn is_taskbar(x: i32, y: i32) -> bool {
+        TASKBARS.contains(&class_at(x, y).as_str())
+    }
+
+    /// Where the taskbar of the screen a window is on can be seen: left, top,
+    /// width, height. None if it is hidden, as by a video that fills the screen.
+    pub fn taskbar(id: &str) -> Option<(i32, i32, i32, i32)> {
+        let hwnd = handle(id).ok()?;
+        unsafe {
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut about = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if !GetMonitorInfoW(monitor, &mut about).as_bool() {
+                return None;
+            }
+            let bar = TASKBARS.iter().filter_map(|class| FindWindowW(&HSTRING::from(*class), None).ok()).find(|bar| MonitorFromWindow(*bar, MONITOR_DEFAULTTONEAREST) == monitor)?;
+            let mut at = RECT::default();
+            GetWindowRect(bar, &mut at).ok()?;
+            let all = about.rcMonitor;
+            let (left, top, right, bottom) = (at.left.max(all.left), at.top.max(all.top), at.right.min(all.right), at.bottom.min(all.bottom));
+            let (w, h) = (right - left, bottom - top);
+            let shown = (1..8).any(|n| is_taskbar(left + w * n / 8, top + h / 2));
+            (w >= 24 && h >= 24 && shown).then_some((left, top, w, h))
+        }
     }
 
     fn send(inputs: &[INPUT]) -> Result<(), String> {
@@ -461,8 +588,14 @@ mod native {
         false
     }
 
+    pub fn windows() -> Vec<crate::desktop::Window> {
+        Vec::new()
+    }
     pub fn state(_: &str) -> Option<(bool, [i32; 4])> {
         None
+    }
+    pub fn scale(_: &str) -> f64 {
+        1.0
     }
     pub fn mouse_at() -> Option<((i32, i32), (i32, i32))> {
         None
@@ -480,6 +613,12 @@ mod native {
         false
     }
     pub fn desktop() -> Option<String> {
+        None
+    }
+    pub fn is_taskbar(_: i32, _: i32) -> bool {
+        false
+    }
+    pub fn taskbar(_: &str) -> Option<(i32, i32, i32, i32)> {
         None
     }
     pub fn is_desktop(_: i32, _: i32) -> bool {

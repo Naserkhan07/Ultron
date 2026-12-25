@@ -67,3 +67,8 @@ MIT OR Apache-2.0. They are rewritten here; no code is copied.
 
 Ultron's face (ultron-agent/ui/src/voice/face.tsx) is drawn by visi-react
 (https://github.com/joshkim456/visi), MIT License, Copyright (c) 2026 joshkim456.
+
+Which free models exist (ultron-agent/src/offers.rs) is read each day from Free LLM API Hub
+(https://github.com/pacocartones/free-llm-api-hub), MIT License. Learning from finished tasks
+(ultron-agent/src/learned.rs) follows an idea of GenericAgent
+(https://github.com/lsdefine/GenericAgent), MIT License; no code is copied.

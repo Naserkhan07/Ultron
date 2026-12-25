@@ -56,7 +56,7 @@ pub fn is_big(text: &str) -> bool {
     static WHOLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(complete|full|fully|entire|end[- ]to[- ]end|from scratch|whole|in detail|detailed|professional|step by step|everything)\b").unwrap());
     // Work inside an open app is for the mouse, not the team.
     static HERE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\b(in|on|into) (notepad|word|excel|outlook|teams|chrome|brave|this (?:window|page|tab|file|document|field)|the (?:open|current)\b)|\b(?:new|this|the) (?:tab|folder|file|window)\b|\bopen\b").unwrap()
+        Regex::new(r"(?i)\b(in|on|into) (notepad|word|excel|outlook|teams|chrome|brave|this (?:window|page|tab|file|document|field)|the (?:open|current)\b)|\b(?:new|this|the) (?:tab|folder|file|window)\b|\bopen\b|\bclick\b|\bpolarion\b|\bwork\s?items?\b").unwrap()
     });
     let words = text.split_whitespace().count();
     if words < 7 || words > 400 || !MAKE.is_match(text.trim()) || HERE.is_match(text) {

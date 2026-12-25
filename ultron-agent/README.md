@@ -85,8 +85,7 @@ on (see Scheduled tasks for tasks with it off).
 | Web search | no |
 | Open or look at an app, press a control, type | no |
 | Press something that may send, delete, buy or sign in; close an app; Enter in a chat | yes, even with tool safety off |
-| Open a page, click or type in Ultron's own browser | only where it may send, delete, buy or sign in |
-| Read the page open in that browser | no |
+| Work on a page in your own browser | no; Enter on a page with a pay button only if you asked to pay |
 
 - An unanswered request is denied after 5 minutes, and Stop cancels it.
 - Each approval covers one call. Nothing is remembered.
@@ -165,10 +164,10 @@ buttons and fields in a window, not a picture of it. Ask for example:
 
 - Every step asks for your approval, scheduled tasks included, and the box
   names the element about to be used.
-- What it reads from a window is sent to your model provider. The program also
+- What it reads from a window is sent to your model provider, and during a task
+  on the screen also a screenshot of that window and the taskbar. The program also
   keeps recent window snapshots in `.agent-desktop` in your user folder.
-- It cannot take screenshots for the model, pass arguments to programs it
-  starts, or send shortcuts the tool marks as dangerous.
+- It cannot pass arguments to programs it starts, or send shortcuts the tool marks as dangerous.
 - A shell command can still run the program directly, so read shell approvals,
   and remember that tasks with tool safety off do not ask for them.
 - To remove it, delete `tools/agent-desktop.exe`. To keep it elsewhere, pass

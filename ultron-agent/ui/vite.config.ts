@@ -9,5 +9,7 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   resolve: { alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) } },
   build: { outDir: "../console", emptyOutDir: true, chunkSizeWarningLimit: 2000 },
+  // The skins add heads to the ones it has, so there must be only one of it.
+  optimizeDeps: { exclude: ["visi-react"] },
   server: { proxy: { "/api": "http://127.0.0.1:8090" } },
 });

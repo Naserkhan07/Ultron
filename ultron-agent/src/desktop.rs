@@ -22,6 +22,12 @@ pub struct Window {
     pub bounds: [f64; 4],
 }
 
+/// For tests on a desktop somebody works on: the id of the one window that may
+/// be seen and used. Never in the version people run.
+pub fn only() -> Option<String> {
+    if cfg!(debug_assertions) { std::env::var("ULTRON_ONLY").ok() } else { None }
+}
+
 impl Window {
     pub fn middle(&self) -> (i64, i64) {
         let [x, y, width, height] = self.bounds;
@@ -81,7 +87,20 @@ impl Desktop {
         Err(reply["error"]["message"].as_str().unwrap_or("the app did not accept that").to_string())
     }
 
+    /// See `only` for tests.
     pub async fn windows(&self) -> Result<Vec<Window>, String> {
+        let quick = tokio::task::spawn_blocking(|| {
+            crate::winctl::real_pixels();
+            crate::winctl::windows()
+        }).await.unwrap_or_default();
+        if !quick.is_empty() {
+            return Ok(quick.into_iter().filter(|w| only().is_none_or(|id| w.id == id)).collect());
+        }
+        self.listed().await
+    }
+
+    /// The same from the desktop program.
+    async fn listed(&self) -> Result<Vec<Window>, String> {
         let list = self.data(&["list-windows"]).await?;
         let text = |w: &Value, key: &str| w[key].as_str().unwrap_or_default().to_string();
         Ok(list
@@ -96,27 +115,14 @@ impl Desktop {
                 minimized: w["minimized"] == true,
                 bounds: ["x", "y", "width", "height"].map(|k| w["bounds"][k].as_f64().unwrap_or_default()),
             })
+            .filter(|w| only().is_none_or(|id| w.id == id))
             .collect())
     }
 
-    /// Every control and text of a window, nested.
+    /// Every control of a window, nested. Only to find the canvas of a drawing app.
     pub async fn tree(&self, window: &str) -> Result<Value, String> {
         let words = ["snapshot", "--window-id", window, "--compact", "--include-bounds", "--max-depth", "40", "--timeout-ms", "6000"];
         Ok(self.data(&words).await?["tree"].take())
-    }
-
-    pub async fn press(&self, handle: &str) -> Result<(), String> {
-        // Without --headed it refuses whatever needs the window in front.
-        self.data(&["click", handle, "--headed", "--timeout-ms", "8000"]).await.map(|_| ())
-    }
-
-    pub async fn fill(&self, handle: &str, text: &str) -> Result<(), String> {
-        // Setting the value replaces what is there; some fields only take
-        // inserted text.
-        match self.data(&["set-value", handle, text]).await {
-            Ok(_) => Ok(()),
-            Err(_) => self.data(&["type", handle, text]).await.map(|_| ()),
-        }
     }
 }
 
@@ -136,5 +142,21 @@ mod tests {
         let id = |name: &str| Window::pick(&windows, name).map(|w| w.id).unwrap_or_default();
         assert_eq!([id("notepad"), id("a.txt"), id("microsoft teams"), id("Google Chrome"), id("teams chat")], ["2", "1", "3", "4", "3"]);
         assert!(Window::pick(&windows, "excel").unwrap_err().contains("b.txt"));
+    }
+
+    /// Both ways to list the windows tell the same.
+    /// `cargo test live_windows -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_windows() {
+        let desktop = Desktop::new("tools/agent-desktop.exe".into());
+        let since = std::time::Instant::now();
+        let quick = desktop.windows().await.unwrap();
+        let took = since.elapsed();
+        let listed = desktop.listed().await.unwrap();
+        println!("{} windows in {took:?}, the program took {:?}", quick.len(), since.elapsed() - took);
+        let line = |w: &Window| format!("{} {} front {} min {} {:?} {} letters", w.id, w.app, w.front, w.minimized, w.bounds, w.title.chars().count());
+        for w in &quick { println!("quick  {}", line(w)); }
+        for w in &listed { println!("listed {}", line(w)); }
     }
 }

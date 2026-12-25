@@ -210,7 +210,7 @@ impl Vision {
 
 /// Shrinks (and crops) the frame and writes a JPEG. Also says whether a crop
 /// to `region` actually happened (vs falling back to the whole screen).
-fn encode(frame: &Frame, region: Option<(i64, i64, i64, i64)>) -> Result<(Vec<u8>, bool), String> {
+pub fn encode(frame: &Frame, region: Option<(i64, i64, i64, i64)>) -> Result<(Vec<u8>, bool), String> {
     let (full_w, full_h) = (frame.width as i64, frame.height as i64);
     let ((x, y, w, h), cropped) = match region {
         Some((x, y, w, h)) => {
@@ -236,6 +236,19 @@ fn encode(frame: &Frame, region: Option<(i64, i64, i64, i64)>) -> Result<(Vec<u8
     let mut bytes = Vec::new();
     JpegEncoder::new_with_quality(&mut bytes, 72).encode_image(&picture).map_err(|e| e.to_string())?;
     Ok((bytes, cropped))
+}
+
+/// A whole frame as a JPEG, no wider than `most`.
+pub fn jpeg(frame: &Frame, most: u32, quality: u8) -> Result<Vec<u8>, String> {
+    let rgb: Vec<u8> = frame.bgra.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]).collect();
+    let mut picture = RgbImage::from_raw(frame.width, frame.height, rgb).ok_or("the picture has the wrong size")?;
+    if picture.width() > most {
+        let height = (u64::from(picture.height()) * u64::from(most) / u64::from(picture.width())).max(1) as u32;
+        picture = imageops::resize(&picture, most, height, imageops::FilterType::Triangle);
+    }
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, quality).encode_image(&picture).map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 /// Runs on its own thread, which owns the duplication.

@@ -3,7 +3,7 @@
 //! out here. The result is shown on Ultron's own board or drawn with the mouse
 //! in a drawing app, without a look at the screen in between.
 
-use std::{f64::consts::TAU, process::Stdio, sync::Mutex, time::Instant};
+use std::{f64::consts::TAU, sync::Mutex, time::Instant};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ use crate::{
     App,
     desktop::{Desktop, Window},
     gate::Place,
+    opener::Target,
     winctl,
 };
 
@@ -83,7 +84,7 @@ pub fn definition() -> Value {
             top, so 3 o'clock is 90; keep hands shorter than the circle of numbers by at least 6). Any shape may have color, fill (colour names or #hex; a filled shape has an outline only if it has a color) and width (line width, usually 0.4 to 1.5). \
             To change a drawing, send the whole list again with the change, or add true with only the new shapes. \
             Use where \"app\" only if the user names a drawing app or drawing website: if it is not open yet, open it first. \
-            Then call draw at once, without look or browser: it finds the window and its canvas itself, also in the user's own browser, \
+            Then call draw at once, without look: it finds the window and its canvas itself, also in the user's own browser, \
             and draws with the mouse in one colour. Never draw a signature.",
         "parameters": {"type": "object", "required": ["title", "shapes"], "properties": {
             "title": {"type": "string"},
@@ -409,7 +410,7 @@ pub async fn run(app: &App, args: &Value) -> Result<String, String> {
         in_app(&app.desktop, &marks, name).await?
     } else {
         if !app.board.show(crate::context::clip(title, 80), marks, args["add"] == true) {
-            app.browser.window_for(&format!("http://127.0.0.1:{}/board.html", app.browser.own_port)).await?;
+            app.pilot.opener.start(&Target::Link { name: "the board".into(), url: format!("http://127.0.0.1:{}/board.html", app.port) })?;
         }
         format!("Drew \"{title}\" on the board, {count} parts. The user sees it now and can save it there.")
     };
@@ -420,13 +421,6 @@ pub async fn run(app: &App, args: &Value) -> Result<String, String> {
         said += &format!(" Note: {problem}.");
     }
     Ok(said)
-}
-
-/// Starts a program that shows one page in a window of its own.
-pub fn show_page(program: &std::path::Path, url: &str) -> Result<(), String> {
-    let mut command = std::process::Command::new(program);
-    command.arg(format!("--app={url}")).arg("--window-size=820,900").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-    command.spawn().map(|_| ()).map_err(|e| format!("the board could not be opened: {e}"))
 }
 
 #[cfg(test)]

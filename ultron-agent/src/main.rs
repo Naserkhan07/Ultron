@@ -3,8 +3,8 @@
 mod agents;
 mod api;
 mod approvals;
+mod brain;
 mod briefing;
-mod browser;
 mod care;
 mod chat;
 mod context;
@@ -12,6 +12,7 @@ mod cron;
 mod cron_api;
 mod desktop;
 mod draw;
+mod eyes;
 mod finder;
 mod gate;
 mod hindi;
@@ -39,9 +40,13 @@ mod onevoice;
 mod opener;
 mod pilot;
 mod providers;
+mod research;
+mod steps;
 mod store;
 mod thinking;
+mod learned;
 mod lineup;
+mod offers;
 mod toolbox;
 mod tools;
 mod takeover;
@@ -105,7 +110,8 @@ pub struct App {
     pub mcp: mcp::Mcp,
     pub cron: cron::Cron,
     pub desktop: desktop::Desktop,
-    pub browser: browser::Browser,
+    /// Where this program listens.
+    pub port: u16,
     pub pilot: pilot::Pilot,
     pub vision: vision::Vision,
     pub board: draw::Board,
@@ -116,6 +122,8 @@ pub struct App {
     pub speech: Arc<speech::Speech>,
     pub notices: notices::Notices,
     pub routines: routines::Routines,
+    pub learned: learned::Learned,
+    pub offers: offers::Offers,
     pub watcher: watcher::Watcher,
     pub home: briefing::Home,
     pub phone: phone::Phone,
@@ -146,7 +154,14 @@ impl App {
     /// Instructions for something spoken, short so that the answer comes soon.
     pub fn quick_prompt(&self) -> String {
         let note = |name: &str, most| std::fs::read_to_string(self.tools.agent_dir.join(name)).map(|t| context::clip(&t, most).to_string()).unwrap_or_default();
-        format!("{}\n\nToday is {}.\n{}\n{}", agents::QUICK, chrono::Local::now().format("%A, %-d %B %Y, %-I:%M %p"), note("PROFILE.md", 600), note("MEMORY.md", 1_200))
+        // What the user told Ultron itself; the newest is at the end.
+        let told = std::fs::read_to_string(self.tools.workspace.join("MEMORY.md")).unwrap_or_default();
+        let told: Vec<&str> = told.lines().rev().take(25).collect();
+        let told = match told.is_empty() {
+            true => String::new(),
+            false => format!("\nWhat the user told you to remember, newest first; keep to it:\n{}", context::clip(&told.join("\n"), 1_500)),
+        };
+        format!("{}\n\nToday is {}.\n{}\n{}{told}", agents::QUICK, chrono::Local::now().format("%A, %-d %B %Y, %-I:%M %p"), note("PROFILE.md", 600), note("MEMORY.md", 1_200))
     }
 
     pub fn system_prompt(&self) -> String {
@@ -190,6 +205,8 @@ const USES_THE_PC: &str = "You can see and use this PC yourself. open starts app
 async fn main() -> anyhow::Result<()> {
     winctl::real_pixels();
     takeover::start();
+    // A test locked to one window must never run with a build that ignores it.
+    anyhow::ensure!(desktop::only().is_some() || std::env::var_os("ULTRON_ONLY").is_none(), "this build cannot be locked to one window");
     let args = Args::parse();
     let home = dirs::home_dir().context("no home folder")?;
     let data_dir = args.data_dir.unwrap_or_else(|| home.join(".ultron"));
@@ -218,17 +235,22 @@ async fn main() -> anyhow::Result<()> {
     // Off limits even with approval. The workspace may sit inside the data
     // folder, so the data folder's files are listed one by one.
     let mut off_limits = vec![secret.clone()];
-    off_limits.extend(["chats.json", "chats.tmp", "active_model.json", "providers", ".master_key", ".master_key.tmp", "skills.json", "mcp.json", "mcp.tmp", "cron.json", "cron.tmp", "tools.json", "phone.json", "phone.tmp", "routines.json", "routines.tmp", "thinking.json", "models.json", "icons.json", "browser"].map(|f| data_dir.join(f)));
+    off_limits.extend(["chats.json", "chats.tmp", "active_model.json", "providers", ".master_key", ".master_key.tmp", "skills.json", "mcp.json", "mcp.tmp", "cron.json", "cron.tmp", "tools.json", "phone.json", "phone.tmp", "routines.json", "routines.tmp", "learned.json", "learned.tmp", "offers.json", "thinking.json", "models.json", "icons.json", "browser"].map(|f| data_dir.join(f)));
 
+    // A test locked to one window can ask the models that are connected already.
+    let connected = desktop::only().and_then(|_| std::env::var_os("ULTRON_CONNECTED")).map(std::path::PathBuf::from);
     let agent_dir = qwenpaw.join("workspaces").join("default");
     let app = Arc::new(App {
-        browser: browser::Browser::new(&data_dir, args.port),
+        port: args.port,
         pilot: pilot::Pilot::new(data_dir.join("icons.json")),
         board: Default::default(),
         toolbox: toolbox::Toolbox::open(data_dir.join("tools.json")),
         thinking: thinking::Thinking::open(data_dir.join("thinking.json")),
         lineup: lineup::Lineup::open(data_dir.join("models.json")),
-        providers: providers::Providers::new(secret, &data_dir),
+        providers: match &connected {
+            Some(theirs) => providers::Providers::new(secret, theirs).read_only(),
+            None => providers::Providers::new(secret, &data_dir),
+        },
         store: Mutex::new(store::Store::open(data_dir.join("chats.json")).context("cannot read saved chats")?),
         runs: Default::default(),
         warmed: Default::default(),
@@ -242,6 +264,8 @@ async fn main() -> anyhow::Result<()> {
         speech: Arc::new(speech::Speech::new(args.speech_dir, data_dir.join("my-voice.wav"))),
         notices: Default::default(),
         routines: routines::Routines::open(data_dir.join("routines.json")),
+        learned: learned::Learned::open(data_dir.join("learned.json")),
+        offers: offers::Offers::open(data_dir.join("offers.json")),
         watcher: Default::default(),
         home: briefing::Home::open(data_dir.join("home.json")),
         phone: phone::Phone::open(data_dir.join("phone.json")),
@@ -263,6 +287,7 @@ async fn main() -> anyhow::Result<()> {
     phone::start(app.clone());
     app.speech.warm();
     tokio::spawn(lineup::keep_fresh(app.clone()));
+    tokio::spawn(offers::keep_fresh(app.clone()));
     let warming = app.clone();
     tokio::spawn(async move { warming.pilot.opener.refresh().await });
     axum::serve(listener, api::router(app, &args.console_dir))

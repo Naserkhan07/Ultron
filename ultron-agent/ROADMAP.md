@@ -15,8 +15,8 @@ credited.
 | Every configured model, free ones marked | OpenCode console, awesome-free-models | model picker with search, a Free tab and one tab per provider |
 | Local speech in and out | WhisperLiveKit, Open Ultron | `speech.rs` (Moonshine + Supertonic through sherpa-onnx) |
 | Approvals streamed to the UI | ag-ui | approval cards in the console |
-| Reading the desktop without screenshots | Windows accessibility tree, through agent-desktop | `desktop_elements`, `desktop_click`, `desktop_type`: controls by name, with role, value, state and position. The screenshot tool was removed |
-| Browser control | atomic-agent, OpenHuman | `src/browser.rs`: its own Chrome/Edge profile over DevTools. `browser_axtree` and `browser_extract` read the page's structure; `browser` acts and asks first. Password and card fields are refused |
+| Seeing the screen | OmniParser (idea) | Only screenshots: `src/finder.rs` reads text and icons with their places on this PC, `src/eyes.rs` has a local vision model (Ollama) name icons in the background. The accessibility tree is used only to find the canvas of a drawing app and to notice what the user clicks when teaching a routine |
+| Browser control | | Works in the user's own browser, seen in screenshots like every app. There is no separate browser. Password and card fields are refused |
 | Choosing tools | | `src/toolbox.rs`: every tool can be switched off in the composer |
 | Interface | assistant-ui/assistant-ui (MIT) | `ui/`: assistant-ui's own components, built with Vite into `console/` |
 | Windows control at the window, pixel and key level | Jeomon/Windows-Use (MIT) | `src/winctl.rs`, the `windows` tool: list/focus/minimize/maximize/restore/move/resize/close windows; click, double/right/middle click, move, drag, scroll; type text; press shortcuts; new/next/previous/close virtual desktop; wait; screen size. Everything but wait and screen size asks |
@@ -46,7 +46,7 @@ Its ideas are re-built here instead.
 | Agent loop, tools, MCP, skills, cron, approvals | yes |
 | Local models and many providers, model choice | yes |
 | Memory recalled every turn with citations | yes (word match; no embeddings yet) |
-| Browser and desktop control | yes, both by structure, without screenshots |
+| Browser and desktop control | yes, both from screenshots read on this PC |
 | Voice: dictation, spoken replies | yes: dictation, read-aloud and an interruptible Voice Mode |
 | Search engines, Deep Research | one search service; more engines not yet |
 | Token compression for large tool output (RLM) | large output is cut, not compressed or searchable yet |

@@ -80,6 +80,7 @@ pub struct Providers {
     /// The layers last combined, and the result.
     merged: Mutex<(Vec<Arc<Value>>, Listing)>,
     writing: Mutex<()>,
+    read_only: bool,
 }
 
 type Cached = (SystemTime, u64, Arc<Value>);
@@ -169,7 +170,14 @@ impl Providers {
             cache: Mutex::default(),
             merged: Mutex::default(),
             writing: Mutex::default(),
+            read_only: false,
         }
+    }
+
+    /// For a test beside the program somebody uses: nothing of it is changed.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
 
     fn parsed(&self, path: &Path) -> Option<Arc<Value>> {
@@ -262,6 +270,9 @@ impl Providers {
     }
 
     fn write(&self, id: &str, content: Option<&Value>) -> Result<(), Rejected> {
+        if self.read_only {
+            return Ok(());
+        }
         let folder = self.data_dir.join("providers");
         let path = folder.join(format!("{id}.json"));
         fs::create_dir_all(&folder).map_err(storage)?;
@@ -342,7 +353,7 @@ impl Providers {
         let path = self.data_dir.join(".master_key");
         let key = match fs::read_to_string(&path) {
             Ok(key) => key,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !self.read_only => {
                 let key = fernet::Fernet::generate_key();
                 fs::create_dir_all(&self.data_dir).map_err(storage)?;
                 write_atomically(&path, key.as_bytes()).map_err(storage)?;
@@ -546,6 +557,22 @@ mod tests {
         assert!(providers.view("x").is_err());
         assert!(providers.delete("openai").is_err(), "built-ins cannot be deleted");
         assert_eq!(fs::read_to_string(&theirs).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn read_only_changes_no_file() {
+        let dir = std::env::temp_dir().join(format!("ultron-{}", uuid::Uuid::new_v4().simple()));
+        let folder = dir.join("data").join("providers");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("x.json"), r#"{"id":"x","is_custom":true}"#).unwrap();
+        let providers = Providers::new(dir.join("secret"), &dir.join("data")).read_only();
+        providers.update("x", |p| { p["tried_out"] = json!({"a": 1}); Ok(()) }).unwrap();
+        let _ = providers.create(json!({"id": "y"}));
+        let _ = providers.delete("x");
+        assert!(providers.set_key("x", "abc", None).is_err());
+        assert_eq!(fs::read_to_string(folder.join("x.json")).unwrap(), r#"{"id":"x","is_custom":true}"#);
+        assert_eq!((fs::read_dir(&folder).unwrap().count(), fs::read_dir(dir.join("data")).unwrap().count()), (1, 1));
         fs::remove_dir_all(dir).unwrap();
     }
 

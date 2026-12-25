@@ -145,7 +145,7 @@ mod tests {
         approvals.answer(&id, "s1", false);
         assert!(!asked.await.unwrap() && approvals.refused("s1") && !approvals.refused("s2"));
         // Answered at once, without another question.
-        assert!(!approvals.ask_to_act("s1", "browser", &json!({}), "why").await);
+        assert!(!approvals.ask_to_act("s1", "act", &json!({}), "why").await);
         approvals.begin("s1", "");
         assert!(!approvals.refused("s1"));
     }

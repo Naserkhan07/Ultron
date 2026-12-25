@@ -237,6 +237,7 @@ fn ink(gray: &[u8], width: usize, area: Area) -> Option<(Area, Vec<u8>)> {
 
 /// Everything of the size of an icon that stands out, whatever it is, and how
 /// it is drawn.
+/// The shapes of about an icon's size.
 fn shapes(gray: &[u8], width: usize) -> Vec<(Area, Vec<u8>)> {
     // Thin lines first, then solid shapes, which need a wider look around.
     let (thin, solid) = std::thread::scope(|s| {
@@ -270,6 +271,19 @@ fn shapes(gray: &[u8], width: usize) -> Vec<(Area, Vec<u8>)> {
         }
     }
     found
+}
+
+/// Marks as large as a short word. Looked at so closely that a word on a
+/// button does not grow together with the button's frame.
+fn words(gray: &[u8], width: usize) -> Vec<Area> {
+    let set: Vec<u8> = contrast(gray, width, 1).iter().map(|v| u8::from(*v >= 2 * CONTRAST)).collect();
+    let linked: Vec<bool> = spread(&set, width, LINK, u8::max).into_iter().map(|v| v > 0).collect();
+    let grown = LINK as i32 + 1;
+    parts(&linked, width)
+        .into_iter()
+        .map(|((x, y, w, h), _)| (x + grown, y + grown, w - 2 * grown, h - 2 * grown))
+        .filter(|(_, _, w, h)| (14..=160).contains(w) && (8..=40).contains(h) && w * 10 > h * 11)
+        .collect()
 }
 
 // ---- Icons ----
@@ -422,6 +436,12 @@ fn phrases(lines: Vec<Vec<(String, Area)>>) -> Vec<(String, Area)> {
         }
         all.extend(open);
     }
+    // A magnifying glass before the word is read as a letter.
+    for (text, _) in &mut all {
+        if let Some(rest) = ["Q ", "O ", "P ", "p ", "A "].iter().find_map(|sign| text.strip_prefix(sign)).filter(|rest| rest.to_lowercase().starts_with("search")) {
+            *text = rest.to_string();
+        }
+    }
     // Three letters do not fit in a square: that was an icon.
     all.retain(|(text, (_, _, w, h))| is_word(text) && *w as f32 > *h as f32 * 0.4 * text.chars().count().min(6) as f32);
     all
@@ -432,7 +452,10 @@ fn phrases(lines: Vec<Vec<(String, Area)>>) -> Vec<(String, Area)> {
 fn read_again(frame: &Frame, missed: &[Area]) -> Vec<Option<(String, Area)>> {
     const SCALE: i32 = 2;
     const ROOM: i32 = 10;
-    let wide = missed.iter().map(|a| a.2).max().unwrap_or(0) * SCALE + 4 * ROOM;
+    // The reader passes over a short word by itself, but not over a line of it.
+    let copies = |a: &Area| if a.2 <= 110 { 3 } else { 1 };
+    let pitch = |a: &Area| a.2 * SCALE + ROOM;
+    let wide = missed.iter().map(|a| pitch(a) * copies(a)).max().unwrap_or(0) + 4 * ROOM;
     let rows: Vec<i32> = missed.iter().scan(ROOM, |y, a| {
         let top = *y;
         *y += a.3 * SCALE + 3 * ROOM;
@@ -453,7 +476,9 @@ fn read_again(frame: &Frame, missed: &[Area]) -> Vec<Option<(String, Area)>> {
         let ground = pixel(area.0 - 2, area.1 - 2);
         for y in top - ROOM..top + area.3 * SCALE + 2 * ROOM {
             for x in 0..wide {
-                let (a, b) = ((x - 2 * ROOM).div_euclid(SCALE), (y - top).div_euclid(SCALE));
+                let along = x - 2 * ROOM;
+                let along = if (0..pitch(area) * copies(area)).contains(&along) { along % pitch(area) } else { along };
+                let (a, b) = (along.div_euclid(SCALE), (y - top).div_euclid(SCALE));
                 let within = a >= -1 && b >= -1 && a <= area.2 && b <= area.3;
                 let at = ((y * wide + x) * 4) as usize;
                 bgra[at..at + 4].copy_from_slice(&if within { pixel(area.0 + a, area.1 + b) } else { ground });
@@ -461,7 +486,16 @@ fn read_again(frame: &Frame, missed: &[Area]) -> Vec<Option<(String, Area)>> {
         }
     }
     let large = Frame { width: wide as u32, height: high as u32, bgra };
-    for (text, (x, y, w, h)) in phrases(crate::screencheck::read_places(&large).unwrap_or_default()) {
+    let mut lines = crate::screencheck::read_places(&large).unwrap_or_default();
+    for line in &mut lines {
+        // Only the first copy.
+        line.retain(|(_, (x, y, w, h))| {
+            let row = rows.iter().zip(missed).find(|(top, a)| (**top..**top + a.3 * SCALE).contains(&(y + h / 2)));
+            row.is_some_and(|(_, a)| x + w / 2 < 2 * ROOM + pitch(a))
+        });
+    }
+    lines.retain(|line| !line.is_empty());
+    for (text, (x, y, w, h)) in phrases(lines) {
         let middle = y + h / 2;
         let Some(n) = rows.iter().zip(missed).position(|(top, a)| (*top..top + a.3 * SCALE).contains(&middle)) else { continue };
         let (area, top) = (missed[n], rows[n]);
@@ -524,6 +558,47 @@ pub async fn see_closely(shot: &Shot) -> Vec<Thing> {
     .unwrap_or_default()
 }
 
+/// The texts around a point, read enlarged: what the first reading misses.
+pub async fn see_near(shot: &Shot, (x, y): (i32, i32), (w, h): (i32, i32)) -> Vec<Thing> {
+    const SCALE: i32 = 3;
+    let shot = shot.clone();
+    tokio::task::spawn_blocking(move || {
+        let (width, height) = (shot.frame.width as i32, shot.frame.height as i32);
+        let (w, h) = (w.min(width), h.min(height));
+        let left = (x - shot.corner.0 - w / 2).clamp(0, width - w);
+        let top = (y - shot.corner.1 - h / 2).clamp(0, height - h);
+        let large = enlarged(&shot.frame, (left, top, w, h), SCALE);
+        phrases(crate::screencheck::read_places(&large).unwrap_or_default())
+            .into_iter()
+            .map(|(name, (a, b, c, d))| Thing { kind: Kind::Text, name, area: (a / SCALE + left + shot.corner.0, b / SCALE + top + shot.corner.1, c / SCALE, d / SCALE), look: Vec::new() })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// The lines that can be read in a picture, on the screen.
+pub async fn lines(shot: &Shot) -> Vec<(String, Area)> {
+    let shot = shot.clone();
+    tokio::task::spawn_blocking(move || {
+        let read = phrases(crate::screencheck::read_places(&shot.frame).unwrap_or_default());
+        read.into_iter().map(|(text, (x, y, w, h))| (text, (x + shot.corner.0, y + shot.corner.1, w, h))).collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// What is written in a part of the screen, such as a box.
+pub async fn read_in(shot: &Shot, (x, y, w, h): Area) -> String {
+    let shot = shot.clone();
+    tokio::task::spawn_blocking(move || {
+        let area = (x - shot.corner.0, y - shot.corner.1, w, h);
+        read_again(&shot.frame, &[area]).into_iter().flatten().map(|(text, _)| text).collect::<Vec<_>>().join(" ")
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Two texts in one row with hardly a gap that belong together or not: the
 /// box around both, if it is worth reading again.
 fn torn(a: Area, b: Area) -> Option<Area> {
@@ -564,15 +639,26 @@ pub fn find(frame: &Frame) -> Result<Vec<Thing>, String> {
     if width < 40 || frame.height < 40 {
         return Err("the picture is too small".into());
     }
-    let (texts, found) = std::thread::scope(|s| {
-        let shapes = s.spawn(|| shapes(&gray(frame), width));
+    let gray = gray(frame);
+    let (texts, mut found, words) = std::thread::scope(|s| {
+        let shapes = s.spawn(|| shapes(&gray, width));
+        let words = s.spawn(|| words(&gray, width));
         let texts = crate::screencheck::read_places(frame);
-        (texts, shapes.join().expect("finding shapes"))
+        (texts, shapes.join().expect("finding shapes"), words.join().expect("finding words"))
     });
     let mut texts = whole(frame, phrases(texts?));
-    let mut found = found;
     found.retain(|(area, _)| !texts.iter().any(|(_, t)| inside(*area, *t) > 0.3 || inside(*t, *area) > 0.6));
-    let missed: Vec<Area> = found.iter().map(|(area, _)| *area).filter(|(_, _, w, h)| *w * 10 > *h * 13 && (12..60).contains(h)).take(40).collect();
+    let mut missed: Vec<Area> = found.iter().map(|(area, _)| *area).filter(|(_, _, w, h)| *w * 10 > *h * 13 && (12..60).contains(h)).take(40).collect();
+    // The reader skips a short word by itself, and one on a button with a
+    // frame ("Edit") is no shape of its own.
+    let new = |word: &Area| !texts.iter().any(|(_, t)| inside(*word, *t) > 0.2 || inside(*t, *word) > 0.5) && !missed.iter().any(|m| inside(*m, *word) > 0.5 || inside(*word, *m) > 0.5);
+    let within: Vec<Area> = words.into_iter().filter(new).take(40).collect();
+    // The reader needs a little room around a word.
+    let (right, bottom) = (frame.width as i32, frame.height as i32);
+    missed.extend(within.into_iter().map(|(x, y, w, h)| {
+        let (left, top) = ((x - 7).max(0), (y - 4).max(0));
+        (left, top, (x + w + 7).min(right) - left, (y + h + 4).min(bottom) - top)
+    }));
     texts.extend(read_again(frame, &missed).into_iter().flatten());
     let mut icons: Vec<Thing> = found
         .into_iter()
@@ -591,7 +677,6 @@ pub fn find(frame: &Frame) -> Result<Vec<Thing>, String> {
     // A photo is full of shapes. The named ones are sure to be something.
     icons.sort_by_key(|i| i.name.is_empty());
     icons.truncate(MAX_ICONS);
-    let gray = gray(frame);
     let fits = |(x, y, w, h): Area| x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= frame.width as i32 && y + h <= frame.height as i32;
     let mut all: Vec<Thing> = texts
         .into_iter()
@@ -600,6 +685,8 @@ pub fn find(frame: &Frame) -> Result<Vec<Thing>, String> {
             // shape is kept to find it again before a click.
             let drawn = (name.chars().count() <= 2 && fits(area)).then(|| ink(&gray, width, area)).flatten();
             let look = drawn.map(|((_, _, w, h), drawn)| look_of(w, h, |a, b| drawn[(b * w + a) as usize])).unwrap_or_default();
+            // The magnifier of a search box is read as a letter.
+            let name = name.strip_prefix("Q ").filter(|rest| rest.to_lowercase().starts_with("sear")).map(String::from).unwrap_or(name);
             Thing { kind: Kind::Text, name, area, look }
         })
         .collect();
@@ -607,6 +694,82 @@ pub fn find(frame: &Frame) -> Result<Vec<Thing>, String> {
     // In reading order, rows of about a line's height.
     all.sort_by_key(|t| (t.middle().1 / 24, t.area.0));
     Ok(all)
+}
+
+/// A letter may be misread, but NAD-500 is never NAD-540.
+pub fn same_digits(a: &str, b: &str) -> bool {
+    a.chars().filter(char::is_ascii_digit).eq(b.chars().filter(char::is_ascii_digit))
+}
+
+/// Whether this has the size and shape of an icon to press.
+pub fn like_icon((_, _, w, h): Area) -> bool {
+    (12..=64).contains(&w) && (12..=64).contains(&h) && w * 2 >= h && h * 2 >= w
+}
+
+/// An even box with an edge on all four sides, tall enough to write in.
+fn box_at(frame: &Frame, (x, y): (i32, i32)) -> Option<Area> {
+    const HIGHEST: i32 = 420;
+    let (width, height) = (frame.width as i32, frame.height as i32);
+    let pixel = |x: i32, y: i32| {
+        let at = ((y * width + x) * 4) as usize;
+        [frame.bgra[at], frame.bgra[at + 1], frame.bgra[at + 2]]
+    };
+    if x < 1 || y < 1 || x >= width - 1 || y >= height - 1 {
+        return None;
+    }
+    let ground = pixel(x, y);
+    let even = |x: i32, y: i32| pixel(x, y).iter().zip(ground).all(|(a, b)| a.abs_diff(b) <= 7);
+    // None if there is no edge before the end of the picture.
+    let up = (1..=y.min(HIGHEST)).find(|n| !even(x, y - n))?;
+    let down = (1..(height - y).min(HIGHEST)).find(|n| !even(x, y + n))?;
+    let (top, bottom) = (y - up + 1, y + down - 1);
+    if !(18..=HIGHEST).contains(&(bottom - top + 1)) {
+        return None;
+    }
+    // Along the top, where no text is in the way. Corners may be round.
+    let row = top + 2;
+    let left = x - (1..=x).find(|n| !even(x - n, row))? + 1;
+    let right = x + (1..width - x).find(|n| !even(x + n, row))? - 1;
+    let low = bottom - 2;
+    let whole = (left + 4..right - 4).step_by(3).all(|x| even(x, row) && even(x, low));
+    // A real edge all along; gaps between texts have none.
+    let edge = |mut spots: Vec<(i32, i32)>| {
+        let all = spots.len();
+        spots.retain(|&(x, y)| !even(x, y));
+        all > 0 && spots.len() * 100 >= all * 92
+    };
+    let framed = edge((left + 8..right - 8).map(|x| (x, top - 1)).collect()) && edge((left + 8..right - 8).map(|x| (x, bottom + 1)).collect())
+        && edge((top + 5..bottom - 5).map(|y| (left - 1, y)).collect()) && edge((top + 5..bottom - 5).map(|y| (right + 1, y)).collect());
+    (right - left >= 70 && right - left > bottom - top && whole && framed).then_some((left, top, right - left + 1, bottom - top + 1))
+}
+
+/// The box to write in around a text that stands in it as a hint: there is
+/// empty room to its right, while a button has its name in the middle, and a
+/// line around it, while the band behind a heading has none.
+fn hint_box(frame: &Frame, (x, y, w, h): Area) -> Option<Area> {
+    let pixel = |x: i32, y: i32| {
+        let at = ((y.clamp(0, frame.height as i32 - 1) * frame.width as i32 + x.clamp(0, frame.width as i32 - 1)) * 4) as usize;
+        [frame.bgra[at], frame.bgra[at + 1], frame.bgra[at + 2]]
+    };
+    let same = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 7);
+    let middle = y + h / 2;
+    [x - 4, x + w + 6].into_iter().find_map(|a| {
+        let found = box_at(frame, (a, middle)).filter(|b| b.0 <= x && b.0 + b.2 > x + w + 20 && b.3 <= (h * 4).max(64))?;
+        let ground = pixel(a, middle);
+        let empty = (x + w + 8..found.0 + found.2 - 64).all(|a| same(pixel(a, middle), ground));
+        let line = !same(pixel(found.0 - 1, middle), pixel(found.0 - 5, middle)) || !same(pixel(found.0 - 2, middle), pixel(found.0 - 5, middle));
+        (empty && line).then_some(found)
+    })
+}
+
+fn field_by(frame: &Frame, (x, y, w, h): Area) -> Option<Area> {
+    let middle = y + h / 2;
+    if let Some(found) = hint_box(frame, (x, y, w, h)) {
+        return Some(found);
+    }
+    let beside = (x + w + 6..(x + w + 420).min(frame.width as i32)).step_by(4).find_map(|a| box_at(frame, (a, middle)).filter(|b| b.0 > x + w - h / 2));
+    let below = || (y + h + 4..(y + h + 110).min(frame.height as i32)).step_by(3).find_map(|b| box_at(frame, (x + 6, b)).filter(|b| b.1 > y + h));
+    beside.or_else(below)
 }
 
 /// A picture of a window, and where on the screen its corner was.
@@ -617,9 +780,182 @@ pub struct Shot {
 }
 
 impl Shot {
+    #[cfg(test)]
+    pub fn of(frame: Frame) -> Self {
+        Self { frame: Arc::new(frame), corner: (0, 0) }
+    }
+
     fn take(window: &str) -> Option<Self> {
         let (frame, corner) = screen::window(window).ok()?;
         Some(Self { frame: Arc::new(frame), corner })
+    }
+
+    /// Where on the screen this is.
+    pub fn area(&self) -> Area {
+        (self.corner.0, self.corner.1, self.frame.width as i32, self.frame.height as i32)
+    }
+
+    pub fn whole_area(window: &Shot, bar: Option<&Shot>) -> Area {
+        let (x, y, w, h) = window.area();
+        let Some((a, b, c, d)) = bar.map(Shot::area) else { return (x, y, w, h) };
+        let (left, top) = (x.min(a), y.min(b));
+        (left, top, (x + w).max(a + c) - left, (y + h).max(b + d) - top)
+    }
+
+    /// The window and the taskbar in one picture, each in its place. What else
+    /// is on the screen is left grey.
+    pub fn whole(window: &Shot, bar: Option<&Shot>) -> Shot {
+        let (left, top, w, h) = Self::whole_area(window, bar);
+        let row = w as usize * 4;
+        let mut bgra = vec![128u8; row * h as usize];
+        for shot in [Some(window), bar].into_iter().flatten() {
+            let (x, y, wide, _) = shot.area();
+            let (x, y) = ((x - left) as usize * 4, (y - top) as usize);
+            for (n, line) in shot.frame.bgra.chunks_exact(wide as usize * 4).enumerate() {
+                bgra[(y + n) * row + x..][..line.len()].copy_from_slice(line);
+            }
+        }
+        Shot { frame: Arc::new(Frame { width: w as u32, height: h as u32, bgra }), corner: (left, top) }
+    }
+
+    /// Whether nothing is drawn at a point of the screen.
+    pub fn is_blank(&self, (x, y): (i32, i32)) -> bool {
+        let (x, y) = (x - self.corner.0, y - self.corner.1);
+        let (w, h) = (self.frame.width as i32, self.frame.height as i32);
+        let pixel = |x: i32, y: i32| &self.frame.bgra[((y.clamp(0, h - 1) * w + x.clamp(0, w - 1)) * 4) as usize..][..3];
+        let ground = pixel(x, y);
+        (-14..=14).all(|b| (-20..=20).all(|a| pixel(x + a, y + b).iter().zip(ground).all(|(a, b)| a.abs_diff(*b) <= 12)))
+    }
+
+    /// Sharp enough to point into it exactly, and small: on a slow line sending
+    /// it takes longer than the answer. With 1440 the models hit as many places
+    /// as with 1920 (`brain::tests::live_points`) at half the size.
+    pub fn jpeg(&self) -> Result<Vec<u8>, String> {
+        crate::vision::jpeg(&self.frame, 1440, 62)
+    }
+
+    /// The place around a point before and now, side by side in full size. None
+    /// if the window was moved in between.
+    pub fn before_and_now(&self, now: &Shot, (x, y): (i32, i32)) -> Option<Vec<u8>> {
+        const GAP: i32 = 12;
+        let (_, _, wide, high) = self.area();
+        if self.area() != now.area() {
+            return None;
+        }
+        let (w, h) = (wide.min(380), high.min(170));
+        let left = (x - self.corner.0 - w / 2).clamp(0, wide - w);
+        let top = (y - self.corner.1 - h / 2).clamp(0, high - h);
+        let all = (w * 2 + GAP) as usize * 4;
+        let mut bgra = vec![255u8; all * h as usize];
+        for (n, shot) in [self, now].into_iter().enumerate() {
+            for row in 0..h {
+                let from = ((top + row) * wide + left) as usize * 4;
+                let to = row as usize * all + n * (w + GAP) as usize * 4;
+                bgra[to..to + w as usize * 4].copy_from_slice(&shot.frame.bgra[from..from + w as usize * 4]);
+            }
+        }
+        let both = Frame { width: (w * 2 + GAP) as u32, height: h as u32, bgra };
+        crate::vision::jpeg(&both, 1600, 72).ok()
+    }
+
+    /// The box to write in at a point of the screen, if there is one.
+    pub fn box_around(&self, (x, y): (i32, i32)) -> Option<Area> {
+        let (a, b, w, h) = box_at(&self.frame, (x - self.corner.0, y - self.corner.1))?;
+        Some((a + self.corner.0, b + self.corner.1, w, h))
+    }
+
+    /// An icon as a small JPEG picture, large enough for a model to see.
+    pub fn picture(&self, (x, y, w, h): Area) -> Option<Vec<u8>> {
+        let side = w.max(h) + 8;
+        let (left, top) = (x - self.corner.0 - (side - w) / 2, y - self.corner.1 - (side - h) / 2);
+        crate::vision::encode(&enlarged(&self.frame, (left, top, side, side), (112 / side).max(1)), None).ok().map(|(jpeg, _)| jpeg)
+    }
+
+    /// The box to write in that belongs to a text: around it, to the right of
+    /// it or below it. On the screen.
+    pub fn field(&self, (x, y, w, h): Area) -> Option<Area> {
+        let (x, y) = (x - self.corner.0, y - self.corner.1);
+        let (a, b, w, h) = field_by(&self.frame, (x, y, w, h))?;
+        Some((a + self.corner.0, b + self.corner.1, w, h))
+    }
+
+    /// Whether something else is to be seen in an area of the screen, its edge
+    /// left out: that lights up when a box is clicked.
+    pub fn differs_in(&self, other: &Shot, (x, y, w, h): Area) -> bool {
+        let pixel = |shot: &Shot, x: i32, y: i32| {
+            let (x, y) = (x - shot.corner.0, y - shot.corner.1);
+            (x >= 0 && y >= 0 && x < shot.frame.width as i32 && y < shot.frame.height as i32).then(|| {
+                let at = ((y * shot.frame.width as i32 + x) * 4) as usize;
+                [shot.frame.bgra[at], shot.frame.bgra[at + 1], shot.frame.bgra[at + 2]]
+            })
+        };
+        // More than a caret, which is a line or two wide.
+        let columns = (x + 4..x + w - 4).filter(|&a| (y + 4..y + h - 4).any(|b| match (pixel(self, a, b), pixel(other, a, b)) {
+            (Some(a), Some(b)) => a.iter().zip(b).any(|(a, b)| a.abs_diff(b) > 40),
+            _ => false,
+        })).count();
+        columns > 4
+    }
+
+    /// The dialog that opened on top of a page: the page is the same as in the
+    /// other picture, only darker, and what does not fit that is the dialog.
+    /// `top` is where the page begins. On the screen.
+    pub fn dialog_over(&self, page: &Shot, top: i32) -> Option<Area> {
+        const STEP: usize = 8;
+        if self.corner != page.corner || (self.frame.width, self.frame.height) != (page.frame.width, page.frame.height) {
+            return None;
+        }
+        let (width, height) = (self.frame.width as usize, self.frame.height as usize);
+        let light = |shot: &Shot, x: usize, y: usize| {
+            let at = (y * width + x) * 4;
+            shot.frame.bgra[at..at + 3].iter().map(|c| f32::from(*c)).sum::<f32>() / 3.0
+        };
+        let from = (top - self.corner.1).max(0) as usize;
+        // What is dark already tells nothing.
+        let spots: Vec<(usize, usize, f32)> = (from..height).step_by(STEP).flat_map(|y| (0..width).step_by(STEP).map(move |x| (x, y)))
+            .filter_map(|(x, y)| Some((x, y, light(page, x, y))).filter(|s| s.2 > 60.0).map(|(x, y, was)| (x, y, light(self, x, y) / was))).collect();
+        let mut darker: Vec<f32> = spots.iter().map(|s| s.2).filter(|r| (0.05..0.85).contains(r)).collect();
+        if spots.len() < 400 || darker.len() * 4 < spots.len() {
+            return None;
+        }
+        darker.sort_by(f32::total_cmp);
+        let veil = darker[darker.len() / 2];
+        let fits = |r: f32| (r - veil).abs() <= 0.07;
+        let same = spots.iter().filter(|s| fits(s.2)).count();
+        // Another page would not be darker by the same everywhere.
+        if same * 100 < spots.len() * 25 || same * 100 < darker.len() * 60 {
+            return None;
+        }
+        // Lines with enough of it, so that a letter or two do not count.
+        let range = |along: fn(&(usize, usize, f32)) -> usize, end: usize| {
+            let mut counts = vec![0usize; end / STEP + 1];
+            spots.iter().filter(|s| !fits(s.2)).for_each(|s| counts[along(s) / STEP] += 1);
+            let enough = counts.iter().max()? / 3;
+            let first = counts.iter().position(|c| *c > enough.max(3))?;
+            let last = counts.iter().rposition(|c| *c > enough.max(3))?;
+            Some(((first * STEP) as i32, (last * STEP + STEP) as i32))
+        };
+        let ((left, right), (up, down)) = (range(|s| s.0, width)?, range(|s| s.1, height)?);
+        // Around it all is veiled, and in it nearly nothing.
+        let within = |s: &&(usize, usize, f32)| (left..right).contains(&(s.0 as i32)) && (up..down).contains(&(s.1 as i32));
+        let (inside, veiled) = spots.iter().filter(within).fold((0, 0), |(n, v), s| (n + 1, v + usize::from(fits(s.2))));
+        let outside = spots.len() - inside;
+        if veiled * 10 > inside * 4 || (same - veiled) * 100 < outside * 85 {
+            return None;
+        }
+        let (w, h) = (right - left, down - up);
+        let whole = (width * (height - from)) as i32;
+        // The title of a dialog can be as dark as the page behind it.
+        let up = (up - 70).max(from as i32);
+        (w >= 160 && h >= 80 && w * h * 100 < whole * 85).then_some((left - 10 + self.corner.0, up + self.corner.1, w + 20, down - up + 10))
+    }
+
+    /// The box to write in that a text stands in, on the screen.
+    pub fn hint_box(&self, (x, y, w, h): Area) -> Option<Area> {
+        let (a, b, wide, high) = hint_box(&self.frame, (x - self.corner.0, y - self.corner.1, w, h))?;
+        let a = a + self.corner.0;
+        let (before, after) = (x - a, a + wide - x - w);
+        (wide >= 120 && after > before * 2 + 20).then_some((a, b + self.corner.1, wide, high))
     }
 
     /// Whether a small box around a point on the screen looks as it does in
@@ -641,12 +977,41 @@ impl Shot {
         seen > 40 && changed * 20 <= seen
     }
 
+    /// Whether the place around a point and all of `area` look as in the other
+    /// picture.
+    pub fn same_in(&self, other: &Shot, at: (i32, i32), area: Option<Area>) -> bool {
+        let within = |(x, y, w, h): Area, shot: &Shot| {
+            let (l, t, wide, high) = shot.area();
+            x >= l && y >= t && x + w <= l + wide && y + h <= t + high
+        };
+        self.same_at(other, at) && area.is_none_or(|a| within(a, self) && within(a, other) && !self.differs_in(other, a))
+    }
+
     /// How many of a grid of pixels differ, in thousandths.
-    fn differs(&self, other: &Shot) -> usize {
+    pub fn differs(&self, other: &Shot) -> usize {
+        self.differs_beyond(other, None)
+    }
+
+    /// Whether every pixel is as it was.
+    fn same_as(&self, other: &Shot) -> bool {
+        self.corner == other.corner && self.frame.width == other.frame.width && self.frame.bgra == other.frame.bgra
+    }
+
+    /// The same without what is around `area` (on the screen): the button that
+    /// lights up there, its tip, and the address a browser shows in the corner.
+    pub fn differs_beyond(&self, other: &Shot, area: Option<Area>) -> usize {
         if (self.frame.width, self.frame.height, self.corner) != (other.frame.width, other.frame.height, other.corner) {
             return 1000;
         }
-        let grid = |f: &Frame| f.bgra.as_chunks::<4>().0.iter().step_by(37).copied().collect::<Vec<_>>();
+        let width = self.frame.width as usize;
+        let beyond = |at: usize| {
+            let Some((x, y, w, h)) = area else { return true };
+            let (across, down) = ((at % width) as i32, (at / width) as i32);
+            let (left, top) = (x - self.corner.0, y - self.corner.1);
+            let near = across >= left - 250 && across < left + w + 250 && down >= top - 26 && down < top + h + 52;
+            !near && down < self.frame.height as i32 - 34
+        };
+        let grid = |f: &Frame| f.bgra.as_chunks::<4>().0.iter().enumerate().step_by(37).filter(|(at, _)| beyond(*at)).map(|(_, p)| *p).collect::<Vec<_>>();
         let (a, b) = (grid(&self.frame), grid(&other.frame));
         a.iter().zip(&b).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 24)).count() * 1000 / a.len().max(1)
     }
@@ -675,6 +1040,58 @@ pub async fn settle(window: &str, most: Duration) {
     .await;
 }
 
+/// A picture of a window as it is now, to compare with later.
+pub async fn picture(window: &str) -> Option<Shot> {
+    let id = window.to_string();
+    tokio::task::spawn_blocking(move || Shot::take(&id)).await.ok()?
+}
+
+/// What came after a click or a key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Answer {
+    /// Nothing at all changed: it may not have arrived.
+    Nothing,
+    /// Only what was clicked looks different: a box ticked, a button lit up.
+    Near,
+    Changed,
+}
+
+/// Waits until a window has answered: first that anything changes away from
+/// what was clicked, then that it has been still for `still`. A button lights
+/// up at once, while the page often stays the old one for half a second more.
+pub async fn answered(window: &str, before: Shot, clicked: Option<Area>, first: Duration, still: Duration) -> Answer {
+    const MOST: Duration = Duration::from_millis(3_500);
+    let id = window.to_string();
+    tokio::task::spawn_blocking(move || {
+        let start = Instant::now();
+        let mut last = loop {
+            let Some(now) = Shot::take(&id) else { return Answer::Changed };
+            // A little of it, such as the outline that leaves another button or
+            // a clock, may come long before the answer itself.
+            let changed = now.differs_beyond(&before, clicked);
+            if changed > 40 || (changed > 1 && start.elapsed() >= first) {
+                break now;
+            }
+            if start.elapsed() >= first {
+                return if now.same_as(&before) { Answer::Nothing } else { Answer::Near };
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        };
+        let mut since = Instant::now();
+        while since.elapsed() < still && start.elapsed() < MOST {
+            std::thread::sleep(Duration::from_millis(60));
+            let Some(now) = Shot::take(&id) else { break };
+            if now.differs(&last) > 1 {
+                since = Instant::now();
+            }
+            last = now;
+        }
+        Answer::Changed
+    })
+    .await
+    .unwrap_or(Answer::Changed)
+}
+
 /// Whether nothing has changed at a point since a picture was taken.
 pub async fn unchanged(window: &str, before: &Shot, at: (i32, i32)) -> bool {
     let (id, before) = (window.to_string(), before.clone());
@@ -695,12 +1112,73 @@ pub async fn see(window: &str) -> Result<(Vec<Thing>, Shot), String> {
     .map_err(|e| e.to_string())?
 }
 
+/// The buttons of a taskbar that are not among `known`: whatever has another
+/// colour than the empty strip above it. In the picture.
+fn buttons(frame: &Frame, known: &[Thing]) -> Vec<Thing> {
+    let (width, height) = (frame.width as i32, frame.height as i32);
+    let pixel = |x: i32, y: i32| &frame.bgra[((y * width + x) * 4) as usize..][..3];
+    // Below is the dash of an open app.
+    let (first, last) = (height / 10, height * 4 / 5);
+    let drawn = |x: i32| {
+        let empty = pixel(x, height / 16);
+        let rows: Vec<i32> = (first..last).filter(|y| pixel(x, *y).iter().zip(empty).any(|(a, b)| a.abs_diff(*b) > 45)).collect();
+        (rows.len() >= 2).then(|| (rows[0], rows[rows.len() - 1]))
+    };
+    let mut found: Vec<Area> = Vec::new();
+    for x in 0..width {
+        let Some((top, bottom)) = drawn(x) else { continue };
+        match found.last_mut().filter(|(a, _, w, _)| x - (a + w) <= height / 12) {
+            Some((a, b, w, h)) => {
+                let end = (*b + *h).max(bottom + 1);
+                (*b, *w) = ((*b).min(top), x + 1 - *a);
+                *h = end - *b;
+            }
+            None => found.push((x, top, 1, bottom + 1 - top)),
+        }
+    }
+    let gray = gray(frame);
+    found.into_iter().filter(|area| like_icon(*area) && !known.iter().any(|t| inside(*area, t.area) > 0.2 || inside(t.area, *area) > 0.3)).filter_map(|area| {
+        let ((x, y, w, h), drawn) = ink(&gray, width as usize, area)?;
+        Some(Thing { kind: Kind::Icon, name: String::new(), area: (x, y, w, h), look: look_of(w, h, |a, b| drawn[(b * w + a) as usize]) })
+    }).collect()
+}
+
+/// The rest of the screen a window is on: the Windows taskbar below it, with
+/// its places on the screen. None if it is hidden.
+pub async fn see_taskbar(window: &str) -> Option<(Vec<Thing>, Shot)> {
+    let id = window.to_string();
+    tokio::task::spawn_blocking(move || {
+        crate::winctl::real_pixels();
+        let area = crate::winctl::taskbar(&id)?;
+        let frame = screen::part(area)?;
+        let mut things = find(&frame).ok()?;
+        things.extend(buttons(&frame, &things));
+        things.sort_by_key(|t| t.area.0);
+        things.iter_mut().for_each(|t| (t.area.0, t.area.1) = (t.area.0 + area.0, t.area.1 + area.1));
+        Some((things, Shot { frame: Arc::new(frame), corner: (area.0, area.1) }))
+    })
+    .await
+    .ok()?
+}
+
 /// Whether what was seen at this place is still there. In doubt it is not:
 /// looking once more costs little, a wrong click may not.
 pub async fn still_there(window: &str, seen: &Thing) -> bool {
-    let (id, area, look, name) = (window.to_string(), seen.area, seen.look.clone(), seen.name.to_lowercase());
+    let id = window.to_string();
+    still_in(move || screen::window(&id).ok(), seen).await
+}
+
+/// The same for something on the taskbar.
+pub async fn still_on_taskbar(window: &str, seen: &Thing) -> bool {
+    let id = window.to_string();
+    still_in(move || crate::winctl::taskbar(&id).and_then(|area| Some((screen::part(area)?, (area.0, area.1)))), seen).await
+}
+
+async fn still_in(now: impl FnOnce() -> Option<(Frame, (i32, i32))> + Send + 'static, seen: &Thing) -> bool {
+    let (area, look, name) = (seen.area, seen.look.clone(), seen.name.to_lowercase());
     tokio::task::spawn_blocking(move || {
-        let Ok((frame, (left, top))) = screen::window(&id) else { return false };
+        crate::winctl::real_pixels();
+        let Some((frame, (left, top))) = now() else { return false };
         let room = 12;
         let (x, y) = ((area.0 - left - room).max(0), (area.1 - top - room).max(0));
         let (w, h) = ((area.2 + 2 * room).min(frame.width as i32 - x), (area.3 + 2 * room).min(frame.height as i32 - y));
@@ -717,10 +1195,11 @@ pub async fn still_there(window: &str, seen: &Thing) -> bool {
                     // Read alone a line may come out a little different.
                     let letters = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>();
                     let (now, name) = (letters(&now), letters(&name));
-                    now.contains(&name) || (now.len() > 3 && name.contains(&now)) || (!now.is_empty() && crate::opener::distance(&now, &name) <= name.len() / 4)
+                    now.contains(&name) || (now.len() > 3 && name.contains(&now)) || (!now.is_empty() && same_digits(&now, &name) && crate::opener::distance(&now, &name) <= name.len() / 4)
                 };
                 // Small print can only be read when it is larger.
                 same(crate::screencheck::read(&frame, Some(near))) || same(crate::screencheck::read(&enlarged(&frame, (x, y, w, h), 3), None))
+                    || same(Ok(read_again(&frame, &[(area.0 - left - 5, area.1 - top - 3, area.2 + 10, area.3 + 6)]).into_iter().flatten().map(|(text, _)| text).collect()))
             }
             false => {
                 let Some(((_, _, w, h), drawn)) = ink(&gray(&frame), frame.width as usize, (area.0 - left, area.1 - top, area.2, area.3)) else { return false };
@@ -752,6 +1231,11 @@ impl Names {
         };
         let all = read().unwrap_or_default();
         Self { file, all: Mutex::new(all) }
+    }
+
+    /// Whether what is learned is kept for the next time.
+    pub fn is_kept(&self) -> bool {
+        !self.file.as_os_str().is_empty()
     }
 
     /// Names the icons seen before in this app. What its tip said is surer
@@ -792,12 +1276,16 @@ mod screen {
             Graphics::Gdi::{
                 ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
                 DIB_RGB_COLORS, DeleteDC, DeleteObject, GetTextFaceW, HDC, HGDIOBJ, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-                TextOutW,
+                BitBlt, GetDC, ReleaseDC, SRCCOPY, TextOutW,
             },
+            Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
             UI::{
                 HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
-                WindowsAndMessaging::{EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible},
+                WindowsAndMessaging::{
+                    EnumWindows, GWL_EXSTYLE, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+                    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+                },
             },
         },
         core::{BOOL, HSTRING},
@@ -841,7 +1329,90 @@ mod screen {
     struct Search {
         main: HWND,
         process: u32,
+        /// Those of the same program.
         found: Vec<(HWND, RECT)>,
+        /// Those of other programs.
+        others: Vec<(HWND, RECT)>,
+    }
+
+    /// Whether Windows hides a window that calls itself visible.
+    fn is_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked = 0u32;
+        let read = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4) };
+        read.is_ok() && cloaked != 0
+    }
+
+    /// What can be seen of a window: without its unseen border, and only what
+    /// is on the screen. Nothing else can be clicked.
+    fn seen_of(hwnd: HWND, at: RECT) -> RECT {
+        let mut seen = RECT::default();
+        let read = unsafe { DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&raw mut seen).cast(), size_of::<RECT>() as u32) };
+        if read.is_err() || seen.right <= seen.left {
+            seen = at;
+        }
+        let (x, y, w, h) = unsafe {
+            (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        };
+        RECT { left: seen.left.max(x), top: seen.top.max(y), right: seen.right.min(x + w), bottom: seen.bottom.min(y + h) }
+    }
+
+    /// The screen itself, pixel by pixel as the user sees it.
+    fn copied(at: &RECT) -> Option<Vec<u8>> {
+        let (width, height) = (at.right - at.left, at.bottom - at.top);
+        drawn(width, height, |dc| unsafe {
+            let screen = GetDC(None);
+            let done = BitBlt(dc, 0, 0, width, height, Some(screen), at.left, at.top, SRCCOPY).is_ok();
+            ReleaseDC(None, screen);
+            done
+        })
+    }
+
+    /// What lies over a window of another program: `None` if that is so much
+    /// that the screen does not show the window. Ultron's own windows are to be
+    /// looked through, the others hide what is below them.
+    fn covers(others: &[(HWND, RECT)], at: &RECT) -> Option<Vec<(bool, RECT)>> {
+        let mut all = Vec::new();
+        for (hwnd, r) in others {
+            let r = RECT { left: r.left.max(at.left), top: r.top.max(at.top), right: r.right.min(at.right), bottom: r.bottom.min(at.bottom) };
+            if r.right - r.left < 12 || r.bottom - r.top < 12 {
+                continue;
+            }
+            let style = unsafe { GetWindowLongW(*hwnd, GWL_EXSTYLE) } as u32;
+            // The mouse goes through it, or it is not there at all.
+            if style & WS_EX_TRANSPARENT.0 != 0 || is_cloaked(*hwnd) {
+                continue;
+            }
+            let mut title = [0u16; 64];
+            let length = unsafe { GetWindowTextW(*hwnd, &mut title) }.max(0) as usize;
+            let own = String::from_utf16_lossy(&title[..length]).starts_with("Ultron");
+            let size = |r: &RECT| i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+            if !own && (style & WS_EX_TOPMOST.0 == 0 || size(&r) * 10 > size(at) * 4) {
+                return None;
+            }
+            all.push((own, r));
+        }
+        Some(all)
+    }
+
+    /// A part of a picture.
+    fn cut(bgra: &[u8], from: &RECT, part: &RECT) -> Vec<u8> {
+        let (row, w) = ((from.right - from.left) as usize * 4, (part.right - part.left) as usize * 4);
+        let (x, y) = ((part.left - from.left) as usize * 4, (part.top - from.top) as usize);
+        (0..(part.bottom - part.top) as usize).flat_map(|n| &bgra[(y + n) * row + x..][..w]).copied().collect()
+    }
+
+    /// Puts a picture into another one.
+    fn put(into: &mut [u8], all: &RECT, picture: &[u8], at: &RECT) {
+        let row = (all.right - all.left) as usize * 4;
+        let (w, x, y) = ((at.right - at.left) as usize * 4, (at.left - all.left) as usize * 4, (at.top - all.top) as usize);
+        for (n, line) in picture.chunks_exact(w).enumerate() {
+            into[(y + n) * row + x..][..w].copy_from_slice(line);
+        }
+    }
+
+    fn is_empty(bgra: &[u8], width: i32, height: i32) -> bool {
+        let first = &bgra[(height / 2 * width * 4 + width * 2) as usize..][..3];
+        bgra.as_chunks::<4>().0.iter().step_by(97).all(|p| p[..3] == *first)
     }
 
     unsafe extern "system" fn each(hwnd: HWND, search: LPARAM) -> BOOL {
@@ -852,7 +1423,11 @@ mod screen {
             }
             let (mut process, mut at) = (0, RECT::default());
             GetWindowThreadProcessId(hwnd, Some(&mut process));
-            if process == search.process && IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut at).is_ok() {
+            if process != search.process {
+                if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && GetWindowRect(hwnd, &mut at).is_ok() {
+                    search.others.push((hwnd, at));
+                }
+            } else if IsWindowVisible(hwnd).as_bool() && GetWindowRect(hwnd, &mut at).is_ok() {
                 let (w, h) = (at.right - at.left, at.bottom - at.top);
                 if (24..=1_200).contains(&w) && (16..=1_600).contains(&h) {
                     search.found.push((hwnd, at));
@@ -864,8 +1439,9 @@ mod screen {
 
     /// The menus, lists and tips an app has open over its window: small windows
     /// of the same program above it, the lowest first.
-    fn over(hwnd: HWND) -> Vec<(HWND, RECT)> {
-        let mut search = Search { main: hwnd, process: 0, found: Vec::new() };
+    /// Then the windows of other programs above it.
+    fn over(hwnd: HWND) -> (Vec<(HWND, RECT)>, Vec<(HWND, RECT)>) {
+        let mut search = Search { main: hwnd, process: 0, found: Vec::new(), others: Vec::new() };
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut search.process));
             // Stopping early counts as a failure.
@@ -873,15 +1449,17 @@ mod screen {
         }
         search.found.truncate(6);
         search.found.reverse();
-        search.found
+        (search.found, search.others)
     }
 
     fn print(hwnd: HWND, at: &RECT) -> Option<Vec<u8>> {
         drawn(at.right - at.left, at.bottom - at.top, |dc| unsafe { PrintWindow(hwnd, dc, FULL_CONTENT) }.as_bool())
     }
 
-    /// A picture of a window as it is now, with its open menus, also while
-    /// others cover it, and where on the screen its corner is.
+    /// A picture of a window as the screen shows it now, with its open menus,
+    /// and where on the screen its corner is. A pixel of it is a pixel of the
+    /// screen, so what is found in it is clicked exactly there. A window the
+    /// screen does not show, as others cover it, is drawn for itself.
     pub fn window(id: &str) -> Result<(Frame, (i32, i32)), String> {
         let hwnd = crate::winctl::handle(id)?;
         unsafe {
@@ -895,42 +1473,60 @@ mod screen {
             if !(40..=10_000).contains(&width) || !(40..=10_000).contains(&height) {
                 return Err("the window has no size that can be read".into());
             }
-            let bgra = print(hwnd, &at).ok_or("the window cannot be pictured")?;
-            let first = &bgra[(height / 2 * width * 4 + width * 2) as usize..][..3];
-            if bgra.as_chunks::<4>().0.iter().step_by(97).all(|p| p[..3] == *first) {
+            let seen = seen_of(hwnd, at);
+            if seen.right - seen.left < 40 || seen.bottom - seen.top < 40 {
+                return Err("the window is not on the screen".into());
+            }
+            let near = |r: &RECT| r.right > at.left - 400 && r.left < at.right + 400 && r.bottom > at.top - 400 && r.top < at.bottom + 400;
+            let (menus, others) = over(hwnd);
+            let menus: Vec<(HWND, RECT, RECT)> = menus.into_iter().filter(|(_, r)| near(r)).map(|(h, r)| (h, r, seen_of(h, r)))
+                .filter(|(.., s)| s.right - s.left >= 12 && s.bottom - s.top >= 12).collect();
+            // A menu can reach past the edge of its window.
+            let all = menus.iter().fold(seen, |a, (.., s)| RECT {
+                left: a.left.min(s.left),
+                top: a.top.min(s.top),
+                right: a.right.max(s.right),
+                bottom: a.bottom.max(s.bottom),
+            });
+            let (width, height) = (all.right - all.left, all.bottom - all.top);
+            let frame = |bgra| Ok((Frame { width: width as u32, height: height as u32, bgra }, (all.left, all.top)));
+            if let Some(covers) = covers(&others, &seen)
+                && let Some(mut bgra) = copied(&all)
+                && !is_empty(&bgra, width, height)
+            {
+                let mut below = None;
+                for (own, r) in covers {
+                    let picture = match own {
+                        true => below.get_or_insert_with(|| print(hwnd, &at)).as_ref().map(|p| cut(p, &at, &r)),
+                        // What another window hides cannot be clicked.
+                        false => None,
+                    };
+                    let flat = || vec![128; ((r.right - r.left) * (r.bottom - r.top) * 4) as usize];
+                    put(&mut bgra, &all, &picture.unwrap_or_else(flat), &r);
+                }
+                return frame(bgra);
+            }
+            let main = print(hwnd, &at).ok_or("the window cannot be pictured")?;
+            if is_empty(&main, at.right - at.left, at.bottom - at.top) {
                 return Err("the window gives an empty picture".into());
             }
-            let main = Frame { width: width as u32, height: height as u32, bgra };
-            let near = |r: &RECT| r.right > at.left - 400 && r.left < at.right + 400 && r.bottom > at.top - 400 && r.top < at.bottom + 400;
-            let over: Vec<(HWND, RECT)> = over(hwnd).into_iter().filter(|(_, r)| near(r)).collect();
-            if over.is_empty() {
-                return Ok((main, (at.left, at.top)));
-            }
-            // A menu can reach past the edge of its window.
-            let all = over.iter().fold(at, |a, (_, r)| RECT {
-                left: a.left.min(r.left),
-                top: a.top.min(r.top),
-                right: a.right.max(r.right),
-                bottom: a.bottom.max(r.bottom),
-            });
-            let (width, height) = ((all.right - all.left) as usize, (all.bottom - all.top) as usize);
-            let mut bgra = vec![0u8; width * height * 4];
-            let mut put = |picture: &[u8], r: &RECT| {
-                let (w, x, y) = ((r.right - r.left) as usize * 4, (r.left - all.left) as usize * 4, (r.top - all.top) as usize);
-                for (row, line) in picture.chunks_exact(w).enumerate() {
-                    let start = (y + row) * width * 4 + x;
-                    bgra[start..start + w].copy_from_slice(line);
-                }
-            };
-            put(&main.bgra, &at);
-            for (hwnd, r) in &over {
+            let mut bgra = vec![0u8; (width * height * 4) as usize];
+            put(&mut bgra, &all, &cut(&main, &at, &seen), &seen);
+            for (hwnd, r, s) in &menus {
                 // Some helper windows are empty; they would only cover things.
                 if let Some(picture) = print(*hwnd, r).filter(|p| p.as_chunks::<4>().0.iter().any(|p| p[..3] != [0; 3])) {
-                    put(&picture, r);
+                    put(&mut bgra, &all, &cut(&picture, r, s), s);
                 }
             }
-            Ok((Frame { width: width as u32, height: height as u32, bgra }, (all.left, all.top)))
+            frame(bgra)
         }
+    }
+
+    /// A part of the screen as the user sees it now.
+    pub fn part((x, y, w, h): super::Area) -> Option<Frame> {
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let bgra = copied(&RECT { left: x, top: y, right: x + w, bottom: y + h })?;
+        (!is_empty(&bgra, w, h)).then_some(Frame { width: w as u32, height: h as u32, bgra })
     }
 
     /// One icon of a font, white on black. None if this PC lacks the font.
@@ -964,6 +1560,9 @@ mod screen {
     pub fn window(_: &str) -> Result<(crate::vision::Frame, (i32, i32)), String> {
         Err("only on Windows".into())
     }
+    pub fn part(_: super::Area) -> Option<crate::vision::Frame> {
+        None
+    }
     pub fn glyph(_: &str, _: u32) -> Option<(Vec<u8>, i32)> {
         None
     }
@@ -980,6 +1579,63 @@ mod tests {
             [v, v, v, 255]
         });
         Frame { width: width as u32, height: height as u32, bgra: bgra.collect() }
+    }
+
+    #[test]
+    fn finds_the_colourful_buttons_of_a_taskbar() {
+        let (width, height) = (600usize, 72usize);
+        let inside = |x: usize, y: usize, left: usize| (left..left + 36).contains(&x) && (18..54).contains(&y);
+        let bgra = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).flat_map(|(x, y)| match () {
+            () if inside(x, y, 100) && (110..126).contains(&x) && (30..42).contains(&y) => [255, 255, 255, 255],
+            () if inside(x, y, 100) => [80, 120, 220, 255],
+            () if inside(x, y, 166) => [210, 100, 90, 255],
+            // The dash below an open app, and a background that changes slowly.
+            () if (178..190).contains(&x) && (60..64).contains(&y) => [200, 200, 200, 255],
+            () => [(40 + x / 20) as u8, 25, (30 + x / 30) as u8, 255],
+        }).collect();
+        let frame = Frame { width: width as u32, height: height as u32, bgra };
+        let all = buttons(&frame, &[]);
+        assert_eq!(all.iter().map(|t| t.area).collect::<Vec<_>>(), [(100, 18, 36, 36), (166, 18, 36, 36)]);
+        assert_eq!(buttons(&frame, &all[..1]).len(), 1);
+    }
+
+    #[test]
+    fn finds_the_dialog_over_a_dark_page() {
+        let (width, height) = (1200usize, 800usize);
+        let page = |x: usize, y: usize| if (y / 20) % 3 == 0 && (x / 9) % 2 == 0 && x > 300 { 30u8 } else if x < 200 { 40 } else { 250 };
+        let shot = |at: &dyn Fn(usize, usize) -> u8| Shot { corner: (10, 10), frame: Arc::new(Frame { width: width as u32, height: height as u32,
+            bgra: (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).flat_map(|(x, y)| { let c = at(x, y); [c, c, c, 255] }).collect() }) };
+        let before = shot(&page);
+        let inside = |x: usize, y: usize| (400..900).contains(&x) && (200..600).contains(&y);
+        let with = shot(&|x, y| if inside(x, y) { 255 } else { (f32::from(page(x, y)) * 0.4) as u8 });
+        let (x, y, w, h) = with.dialog_over(&before, 10).unwrap();
+        assert!((385..=415).contains(&(x)) && (490..=560).contains(&w) && y <= 210 && y + h >= 600, "{:?}", (x, y, w, h));
+        assert!(before.dialog_over(&before, 10).is_none());
+        // Another page, and one that is dark all over.
+        assert!(shot(&|x, y| if (x / 40 + y / 30) % 2 == 0 { 240 } else { 90 }).dialog_over(&before, 10).is_none());
+        assert!(shot(&|_, _| 25).dialog_over(&before, 10).is_none());
+    }
+
+    #[test]
+    fn a_button_that_lights_up_is_no_new_page() {
+        let shot = |lit: &[(u32, u32, u32, u32)]| {
+            let (width, height) = (1000u32, 600u32);
+            let mut bgra = vec![255u8; (width * height * 4) as usize];
+            for &(x, y, w, h) in lit {
+                for at in (y..y + h).flat_map(|b| (x..x + w).map(move |a| ((b * width + a) * 4) as usize)) {
+                    bgra[at] = 0;
+                }
+            }
+            Shot::of(Frame { width, height, bgra })
+        };
+        let (plain, button) = (shot(&[]), Some((400, 200, 80, 20)));
+        let lit = shot(&[(300, 190, 260, 42)]);
+        assert!(lit.differs(&plain) > 1);
+        assert_eq!(lit.differs_beyond(&plain, button), 0);
+        assert!(!lit.same_as(&plain) && plain.same_as(&shot(&[])));
+        // The address in a browser's corner, and then a new page.
+        assert_eq!(shot(&[(0, 575, 400, 25)]).differs_beyond(&plain, button), 0);
+        assert!(shot(&[(50, 400, 500, 60)]).differs_beyond(&plain, button) > 1);
     }
 
     #[test]
@@ -1015,6 +1671,18 @@ mod tests {
                 assert!(found.iter().any(|(x, y, w, h)| (x + w / 2 - middle.0).abs() < 3 && (y + h / 2 - middle.1).abs() < 3), "{middle:?} in {found:?}");
             }
         }
+    }
+
+    #[test]
+    fn finds_the_box_that_belongs_to_a_name() {
+        // Boxes with a dark edge: beside, below, and one with its hint in it.
+        let boxes = [(150, 20, 200, 30), (20, 90, 300, 40), (400, 200, 150, 30)];
+        let edge = |x: i32, y: i32| boxes.iter().any(|&(a, b, w, h)| x >= a && x < a + w && y >= b && y < b + h && (x == a || y == b || x == a + w - 1 || y == b + h - 1));
+        let picture = frame(600, 400, 255, 90, edge);
+        assert_eq!(field_by(&picture, (40, 28, 60, 14)), Some((151, 21, 198, 28)));
+        assert_eq!(field_by(&picture, (20, 70, 60, 14)), Some((21, 91, 298, 38)));
+        assert_eq!(field_by(&picture, (410, 208, 50, 14)), Some((401, 201, 148, 28)));
+        assert_eq!(field_by(&picture, (40, 300, 60, 14)), None, "the page itself is no box");
     }
 
     #[test]
@@ -1085,6 +1753,35 @@ mod tests {
     /// Needs a desktop: `cargo test --release live_find -- --ignored --nocapture`
     /// with LOOK_AT set to a window id, and optionally SHOT to a file for the
     /// picture with everything found marked on it.
+    /// Where the time of a look goes. Nothing leaves the PC.
+    /// `cargo test live_times -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_times() {
+        crate::winctl::real_pixels();
+        let list = || std::process::Command::new("tools/agent-desktop.exe").arg("list-windows").output().unwrap().stdout;
+        let time = |name: &str, what: &mut dyn FnMut()| {
+            let mut all: Vec<f32> = (0..4).map(|_| { let t = Instant::now(); what(); t.elapsed().as_secs_f32() * 1000.0 }).collect();
+            all.sort_by(f32::total_cmp);
+            println!("{name:<28} {:>6.0} ms (worst {:.0})", all[1], all[3]);
+        };
+        time("list of windows (program)", &mut || { list(); });
+        let found: serde_json::Value = serde_json::from_slice(&list()).unwrap();
+        let all = found["data"].as_array().unwrap().clone();
+        let id = all.iter().filter(|w| w["minimized"] != true).max_by_key(|w| (w["bounds"]["width"].as_f64().unwrap_or(0.0) * w["bounds"]["height"].as_f64().unwrap_or(0.0)) as i64).unwrap()["id"].as_str().unwrap().to_string();
+        let (frame, _) = screen::window(&id).unwrap();
+        println!("window of {}x{}", frame.width, frame.height);
+        time("picture of the window", &mut || { screen::window(&id).unwrap(); });
+        time("read it all", &mut || { find(&frame).unwrap(); });
+        time("  the reader alone", &mut || { crate::screencheck::read_places(&frame).unwrap(); });
+        let bar = crate::winctl::taskbar(&id).and_then(screen::part).unwrap();
+        time("read the taskbar", &mut || { find(&bar).unwrap(); });
+        for (most, quality) in [(1920, 82), (1600, 75), (1280, 72)] {
+            let size = crate::vision::jpeg(&frame, most, quality).unwrap().len() / 1024;
+            time(&format!("jpeg {most} q{quality}, {size} KB"), &mut || { crate::vision::jpeg(&frame, most, quality).unwrap(); });
+        }
+    }
+
     #[test]
     #[ignore]
     fn live_find() {
@@ -1106,6 +1803,9 @@ mod tests {
         let shaped = start.elapsed();
         let start = std::time::Instant::now();
         let things = find(&frame).unwrap();
+        println!("SHAPES {:?}", found.iter().map(|f| f.0).collect::<Vec<_>>());
+        println!("WORDS {:?}", words(&gray(&frame), frame.width as usize));
+        println!("BUTTONS {:?}", buttons(&frame, &things).iter().map(|t| t.area).collect::<Vec<_>>());
         println!("TIME picture {pictured:?}, shapes {shaped:?} ({}), all {:?}", found.len(), start.elapsed());
         for t in &things {
             let (x, y) = t.middle();

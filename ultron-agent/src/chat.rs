@@ -17,9 +17,9 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::{
-    App, agents,
+    App, agents, brain,
     context::{self, Summary},
-    browser, draw, gate, instant, mcp, media, own, pilot, routines, thinking, toolbox, vision, screencheck,
+    draw, instant, mcp, media, own, pilot, routines, research, steps::{self, Steps}, thinking, toolbox, vision, screencheck,
     lineup::{self, Failure},
     team,
     providers::ModelSlot,
@@ -31,7 +31,7 @@ use crate::{
 /// Model calls allowed in one turn before it is cut off.
 const MAX_STEPS: usize = 25;
 /// More rounds are allowed while working live on the screen.
-const LIVE_STEPS: usize = 60;
+const LIVE_STEPS: usize = 80;
 
 /// Events of a running turn. Late subscribers replay from the start.
 pub struct Run {
@@ -301,12 +301,12 @@ fn save(app: &App, chat_id: &str, output: &[Value]) {
 }
 
 #[derive(Clone, Default, Debug)]
-struct ToolCall {
-    id: String,
-    name: String,
-    arguments: String,
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
     /// Gemini wants this back with the call.
-    signature: String,
+    pub signature: String,
 }
 
 impl ToolCall {
@@ -353,6 +353,13 @@ fn screen_message(info: &TurnInfo, ordinal: usize, text: &str, path: Option<Stri
     metadata["screen"] = json!(true);
     let id = format!("msg_{}", uuid::Uuid::new_v4().simple());
     message(&id, "message", "user", parts, "completed", &metadata)
+}
+
+/// What a model is asked before it ends a task. Not shown to the user.
+fn check_message(info: &TurnInfo, ordinal: usize, text: &str) -> Value {
+    let mut asked = screen_message(info, ordinal, text, None);
+    asked["metadata"]["check"] = json!(true);
+    asked
 }
 
 fn tool_message(run: &Run, id: String, kind: &str, role: &str, part: Value, metadata: &Value) -> Value {
@@ -429,22 +436,14 @@ async fn perform(app: &App, turn: &Turn, outside: &[mcp::Offered], call: &ToolCa
     if crate::takeover::stopped() {
         return Err(crate::takeover::STOPPED.into());
     }
+    if crate::desktop::only().is_some() && ![pilot::LOOK, pilot::ACT].contains(&call.name.as_str()) {
+        if call.name == pilot::OPEN {
+            return app.pilot.run(app, &turn.session_id, pilot::LOOK, &json!({})).await;
+        }
+        return Err("Not needed: use look and act".into());
+    }
     if own::is_own(&call.name) {
         return own::run(app, &call.name, &args).await;
-    }
-    if browser::is_browser_tool(&call.name) {
-        if let Some(element) = browser::presses_enter(&call.name, &args) {
-            if app.approvals.refused(&turn.session_id) {
-                return Err(SAID_NO.into());
-            }
-            let (field, buttons) = app.browser.around_enter(element).await;
-            if let gate::Verdict::IfTold(what) = gate::enter_on_page(&field, &buttons)
-                && !app.approvals.told(&turn.session_id, what)
-            {
-                return Err(what.untold());
-            }
-        }
-        return app.browser.run(&call.name, &args).await;
     }
     if call.name == draw::NAME {
         if app.approvals.refused(&turn.session_id) {
@@ -569,6 +568,8 @@ async fn work(app: &App, turn: &Turn, outside: &[mcp::Offered], role: &agents::R
             let done = if offered.is_empty() { String::new() } else if did.is_empty() { "Actions: none\n\n".into() } else { format!("Actions:\n{}\n\n", did.join("\n")) };
             return Ok(tools::truncate(format!("{} agent:\n{done}{}", role.title, said.trim())));
         }
+        let mut calls = calls;
+        steps::one_at_a_time(&mut calls);
         for call in &calls {
             let ordinal = history.len();
             history.push(tool_request(&unseen, &info, ordinal, call));
@@ -720,6 +721,12 @@ async fn converse(
     let changed;
     let mut turn = turn;
     if goal.is_none() && turn.attachments.is_empty() && !turn.unattended {
+        if crate::memory::told(&said) == Some(crate::memory::Told::Before) {
+            let earlier = said_before(&history, 6).into_iter().rev().find_map(|(who, text)| (who == "User" && crate::memory::told(&text) != Some(crate::memory::Told::Before)).then_some(text));
+            let told = earlier.map_or(crate::memory::Told::Before, |text| crate::memory::told(&text).unwrap_or(crate::memory::Told::Note(text)));
+            done_alone(run, info, output, "remember", &json!({"note": said}), crate::memory::keep(&app.tools.workspace, &told));
+            return Ok(());
+        }
         match own::answer(app, &said).await {
             Some(own::Own::Done(tool, args, result)) => {
                 done_alone(run, info, output, tool, &args, result);
@@ -740,15 +747,43 @@ async fn converse(
         }
     }
     let is_routine = turn.text.contains(ROUTINE_REST);
+    app.pilot.begin_notes(&turn.session_id);
+    let mut hands = Steps::new(&said);
+    // Done before, so the way is known.
+    let mut tried_known = false;
+    if goal.is_none() && !is_routine && !turn.unattended && turn.attachments.is_empty() && app.toolbox.is_on(pilot::ACT)
+        && let Some((way, steps)) = app.learned.asked(&said)
+    {
+        let before = output.len();
+        if known_way(app, run, turn, info, output, &steps).await {
+            if crate::takeover::stopped() {
+                return Ok(());
+            }
+            // The clicks were made; a look at the screen tells if it is done.
+            for step in &steps {
+                match step {
+                    routines::Step::Act { commands, .. } => commands.iter().for_each(|c| hands.did(c)),
+                    step => hands.did(&step.words()),
+                }
+            }
+        } else {
+            app.learned.forget(&way);
+        }
+        tried_known = true;
+        history.extend_from_slice(&output[before..]);
+    }
     if goal.is_none() && !is_routine && !turn.unattended && turn.attachments.is_empty() && team::is_big(&said) {
         goal = Some(said.clone());
     }
-    if goal.is_none() && !is_routine {
+    // What is done from here on by a model alone can be learned from.
+    let mut teaches = goal.is_none() && !is_routine && !tried_known && !turn.unattended && turn.attachments.is_empty() && instant::is_command(&said);
+    if goal.is_none() && !is_routine && !tried_known {
         let before = output.len();
         if instantly(app, run, turn, info, output).await {
             return Ok(());
         }
         // The first steps may be done already; a model does the rest.
+        teaches &= output.len() == before;
         history.extend_from_slice(&output[before..]);
     }
     // What is spoken is short and wants a quick answer: a small request, which
@@ -792,8 +827,35 @@ async fn converse(
     }
     let inside = instant::is_inside_an_app(turn.text.trim_start().trim_start_matches(VOICE));
     let (mut acted, mut looked) = (false, false);
+    // Work on the screen is done by a model that sees it, if there is one.
+    let mut by_eye = !stuck && !is_routine && !turn.unattended && app.toolbox.is_on(pilot::ACT) && app.desktop.available();
+    let before = said_before(&history, 6).into_iter().map(|(who, text)| format!("{who}: {}", context::clip(&text, 220))).collect::<Vec<_>>().join("\n");
+    if by_eye && (hands.begun() || (inside && research::is_worth_it(&said))) {
+        by_eye = false;
+        match by_sight(app, run, turn, info, output, &said, &before, hands.done().to_vec()).await {
+            Seen::Over(all) => {
+                if all && teaches && !crate::takeover::stopped() {
+                    learn(app, turn, &said, output);
+                }
+                return Ok(());
+            }
+            Seen::Elsewhere => {}
+            // Something is opened first; then it has eyes.
+            Seen::NoWindow => by_eye = true,
+            Seen::Blind(done) => done.iter().skip(hands.done().len()).cloned().collect::<Vec<_>>().iter().for_each(|d| hands.did(d)),
+        }
+    }
+    if hands.begun() {
+        let screen = app.pilot.screen_now(&app.desktop).await;
+        history.push(check_message(info, output.len(), &hands.check("", &screen)));
+        acted = true;
+    }
+    let mut worked_last = false;
+    let mut circles = 0;
+    // Once for a task, with its first look at an app.
+    let mut researches = !stuck && !hands.begun() && !is_routine && research::is_worth_it(&said);
     for step in 0.. {
-        let limit = if app.vision.is_live(&turn.session_id) { LIVE_STEPS } else { MAX_STEPS };
+        let limit = if app.vision.is_live(&turn.session_id) || hands.begun() { LIVE_STEPS } else { MAX_STEPS };
         if step >= limit {
             break;
         }
@@ -804,11 +866,19 @@ async fn converse(
             None => context::request(&system, &history, summary.as_ref()),
         };
         let mut tried: Vec<ModelSlot> = Vec::new();
-        let calls = answer(app, &request, if stuck { &Value::Null } else { &definitions }, quick.then_some(match commanded && !acted {
+        // In the middle of a task words are held back until it is known to be
+        // done, and the model is chosen for its judgement, not its speed.
+        let hold = hands.begun();
+        let mut held = String::new();
+        let calls = answer(app, &request, if stuck { &Value::Null } else { &definitions }, (quick && !hold && !stuck).then_some(match commanded && !acted {
             true if !looked => Must::Act,
             true => Must::Admit,
             false => Must::Answer,
         }), &mut tried, |kind, delta| {
+            if hold && kind == "message" {
+                held.push_str(delta);
+                return;
+            }
             if open.as_ref().is_some_and(|b| b.kind != kind) {
                 output.push(open.take().unwrap().close(run));
             }
@@ -816,7 +886,7 @@ async fn converse(
             open.get_or_insert_with(|| Block::open(run, kind, info.metadata(ordinal))).append(run, delta);
         })
         .await;
-        let calls = match (calls, &reported) {
+        let mut calls = match (calls, &reported) {
             (Ok(calls), _) => calls,
             // The team's work is there even if no model is left to tell of it.
             (Err(why), Some(report)) => {
@@ -830,15 +900,68 @@ async fn converse(
         if let Some(block) = open.take() {
             output.push(block.close(run));
         }
+        steps::one_at_a_time(&mut calls);
+        // Some models write a call down as text; that is no answer.
+        if calls.is_empty() && !stuck && is_markup(&held) {
+            println!("step {}: a call written as text; next model", step + 1);
+            if let Some(slot) = tried.last() {
+                app.lineup.failed(slot, &Failure::new("a call written as text"));
+            }
+            continue;
+        }
+        if calls.is_empty() && !stuck && hands.is_early() && !crate::takeover::stopped() {
+            println!("step {}: checks whether all is done", step + 1);
+            let screen = app.pilot.screen_now(&app.desktop).await;
+            history.extend_from_slice(&output[started..]);
+            // Only the newest: the screens before it are gone.
+            history.retain(|m| m["metadata"]["check"] != true);
+            history.push(check_message(info, output.len(), &hands.check(&held, &screen)));
+            continue;
+        }
+        if stuck && hold && (held.trim().is_empty() || is_markup(&held)) {
+            held = hands.gave_up();
+        }
+        if calls.is_empty() && !held.trim().is_empty() {
+            let mut block = Block::open(run, "message", info.metadata(output.len()));
+            block.append(run, held.trim());
+            output.push(block.close(run));
+        }
         if calls.is_empty() || stuck {
+            let teaches = teaches && (!hands.begun() || hands.is_checked());
+            if teaches && worked_last && !stuck && !crate::takeover::stopped() {
+                learn(app, turn, &said, output);
+            }
             return Ok(());
+        }
+        // The hands are needed: from here on with eyes.
+        let hands_on = |c: &ToolCall| c.name == pilot::ACT || (commanded && (c.name == pilot::LOOK || (c.name == pilot::OPEN && !instant::is_opening(&said))));
+        if by_eye && !stuck && calls.iter().any(hands_on) {
+            by_eye = false;
+            match by_sight(app, run, turn, info, output, &said, &before, hands.done().to_vec()).await {
+                Seen::Over(all) => {
+                    if all && teaches && !crate::takeover::stopped() {
+                        learn(app, turn, &said, output);
+                    }
+                    return Ok(());
+                }
+                Seen::Elsewhere => {}
+                Seen::NoWindow => by_eye = true,
+                Seen::Blind(done) => done.iter().skip(hands.done().len()).cloned().collect::<Vec<_>>().iter().for_each(|d| hands.did(d)),
+            }
+        }
+        // Nobody can know what to click before the screen was seen.
+        if researches && !looked
+            && let Some(call) = calls.iter_mut().find(|c| c.name == pilot::ACT)
+        {
+            let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_default();
+            call.name = pilot::LOOK.into();
+            call.arguments = json!({"app": args["app"].as_str().unwrap_or_default()}).to_string();
         }
         for call in &calls {
             output.push(tool_request(run, info, output.len(), call));
         }
         let answered = Instant::now();
         let mut screens = Vec::new();
-        let mut finished = None;
         let mut whole_team = None;
         for call in &calls {
             if call.name == team::NAME && app.toolbox.is_on(team::NAME) {
@@ -868,12 +991,46 @@ async fn converse(
                 stuck |= repeats.note(&call.name, &mut result);
             }
             let worked = result.as_ref().is_ok_and(|text| !text.contains("FAILED: "));
+            if [pilot::OPEN, pilot::ACT].contains(&call.name.as_str()) {
+                worked_last = worked;
+            } else if call.name != pilot::LOOK {
+                // It took more than the hands.
+                teaches = false;
+            }
+            // A model that goes in circles is relieved by another one, which
+            // begins at the screen as it is now.
+            if stuck && circles < 3 && hands.begun() && pilot::is_pilot_tool(&call.name)
+                && let Some(slot) = tried.last()
+            {
+                println!("step {}: {} goes in circles; another model goes on", step + 1, slot.model);
+                app.lineup.failed(slot, &Failure::new("going in circles"));
+                (stuck, circles, repeats) = (false, circles + 1, Repeats::default());
+                let (Ok(text) | Err(text)) = &mut result;
+                *text = text.replace(ENOUGH, "\n\n(The same as before. This way does not work: go another one.)");
+            }
             looked |= matches!(call.name.as_str(), pilot::LOOK | pilot::ACT);
             acted |= worked && call.name != pilot::LOOK && !(inside && call.name == pilot::OPEN);
-            // What to say once it is done came with the last step.
-            let said = serde_json::from_str::<Value>(&call.arguments).ok().and_then(|a| a["say"].as_str().map(|s| s.trim().to_string()));
-            finished = said.filter(|s| quick && !s.is_empty() && worked && !(inside && call.name == pilot::OPEN));
+            let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_default();
+            if researches && worked && pilot::is_pilot_tool(&call.name) && !crate::takeover::stopped() {
+                researches = false;
+                if call.name == pilot::OPEN {
+                    app.pilot.screen_now(&app.desktop).await;
+                }
+                if let Some(how) = how_to(app, &said).await {
+                    hands.learn_how(how);
+                }
+            }
+            hands.note(&call.name, &args, &mut result);
             output.push(tool_result(run, info, output.len(), call, result));
+        }
+        if let Some(made) = hands.is_made().filter(|_| !crate::takeover::stopped()) {
+            let mut block = Block::open(run, "message", info.metadata(output.len()));
+            block.append(run, &made);
+            output.push(block.close(run));
+            if teaches {
+                learn(app, turn, &said, output);
+            }
+            return Ok(());
         }
         if let Some(goal) = whole_team {
             let mut desk = Desk { run, turn, info, outside: &outside, output };
@@ -885,13 +1042,6 @@ async fn converse(
             let asked = history.iter().rposition(|m| m["role"] == "user").unwrap_or(0);
             history = history.get(asked).cloned().into_iter().collect();
             continue;
-        }
-        if let Some(said) = finished {
-            println!("step {}: model {:.1}s ({} asked), then done {:.1}s", step + 1, (answered - asked).as_secs_f32(), tried.len(), answered.elapsed().as_secs_f32());
-            let mut block = Block::open(run, "message", info.metadata(output.len()));
-            block.append(run, &said);
-            output.push(block.close(run));
-            return Ok(());
         }
         // Live: a fresh look at the screen after every step, controls and picture
         // together (the controls from Windows, the picture from the capture).
@@ -918,8 +1068,9 @@ async fn converse(
         }
         // Where the time goes, for looking into a slow answer. No content.
         println!(
-            "step {}: model {:.1}s ({} asked), {} {:.1}s",
+            "step {}: {} {:.1}s ({} asked), {} {:.1}s",
             step + 1,
+            tried.last().map_or("model", |s| s.model.as_str()),
             (answered - asked).as_secs_f32(),
             tried.len(),
             calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" "),
@@ -934,6 +1085,13 @@ async fn converse(
 
 /// Weak models ask for the same thing again and again. What each tool said is
 /// counted, and a tool that keeps saying the same gets no more chances.
+const ENOUGH: &str = "\n\n(The same once more, so the tools are off now. Tell the user in a sentence or two what you tried, what is in the way, and what they can do.)";
+
+/// A call that was written down as text.
+fn is_markup(said: &str) -> bool {
+    ["<|tool", "<tool_call", "</tool", "<function="].iter().any(|m| said.contains(m))
+}
+
 #[derive(Default)]
 struct Repeats(std::collections::HashMap<(String, String), usize>);
 
@@ -953,7 +1111,7 @@ impl Repeats {
                 false
             }
             _ => {
-                text.push_str("\n\n(The same once more, so the tools are off now. Tell the user in a sentence or two what you tried, what is in the way, and what they can do.)");
+                text.push_str(ENOUGH);
                 true
             }
         }
@@ -984,6 +1142,376 @@ fn done_alone(run: &Run, info: &TurnInfo<'_>, output: &mut Vec<Value>, tool: &st
     output.push(block.close(run));
 }
 
+/// A quick look at how a task is done in the app on the screen.
+async fn how_to(app: &App, task: &str) -> Option<String> {
+    let begun = Instant::now();
+    let (place, screen) = app.pilot.at();
+    let query = research::query(task, &place);
+    if let Some(known) = research::known(&query) {
+        return Some(known);
+    }
+    let question = research::question(&query, task, &place, &screen).await;
+    let searched = begun.elapsed();
+    let mut said = String::new();
+    let request = [json!({"role": "user", "content": question})];
+    let mut tried = Vec::new();
+    let asked = answer(app, &request, &Value::Null, None, &mut tried, |kind, text| {
+        if kind == "message" {
+            said.push_str(text);
+        }
+    });
+    // Better none than a long wait.
+    let _ = tokio::time::timeout(research::WRITE, asked).await;
+    let steps = research::steps_of(&said);
+    println!("research: {} steps, web {:.1}s, all {:.1}s", steps.as_deref().map_or(0, |s| s.lines().count()), searched.as_secs_f32(), begun.elapsed().as_secs_f32());
+    steps.inspect(|s| research::keep(&query, s))
+}
+
+/// Keeps how this was done, for the next time.
+fn learn(app: &App, turn: &Turn, said: &str, output: &[Value]) {
+    let notes = app.pilot.take_notes(&turn.session_id);
+    let answer = output.last().map(|m| m["content"].to_string()).unwrap_or_default();
+    if app.learned.from(said, &notes, &answer) {
+        println!("learned a task of {} parts", notes.steps.len());
+    }
+}
+
+/// Repeats what worked before. False if it did not work this time; what was
+/// done until then is in the output.
+async fn known_way(app: &App, run: &Run, turn: &Turn, info: &TurnInfo<'_>, output: &mut Vec<Value>, steps: &[routines::Step]) -> bool {
+    let started = Instant::now();
+    let mut calls: Vec<(&'static str, Value)> = Vec::new();
+    for step in steps {
+        match step {
+            routines::Step::Open { open } => calls.push((pilot::OPEN, json!({"what": open}))),
+            routines::Step::Act { app, commands } => calls.extend(commands.chunks(10).map(|c| (pilot::ACT, json!({"commands": c, "app": app})))),
+            routines::Step::Say(_) => return false,
+        }
+    }
+    for (at, (tool, args)) in calls.into_iter().enumerate() {
+        if crate::takeover::stopped() {
+            break;
+        }
+        if at > 0 {
+            app.pilot.ready().await;
+        }
+        app.pilot.fresh();
+        let result = app.pilot.run(app, &turn.session_id, tool, &args).await;
+        let failed = result.as_ref().map_or(true, |said| said.contains("FAILED: "));
+        let call = ToolCall { id: format!("call_{}", uuid::Uuid::new_v4().simple()), name: tool.into(), arguments: args.to_string(), signature: String::new() };
+        output.push(tool_request(run, info, output.len(), &call));
+        output.push(tool_result(run, info, output.len(), &call, result));
+        if failed && !crate::takeover::stopped() {
+            println!("the learned way did not work this time");
+            return false;
+        }
+    }
+    println!("done the learned way in {:.1}s", started.elapsed().as_secs_f32());
+    if crate::takeover::stopped() {
+        let mut block = Block::open(run, "message", info.metadata(output.len()));
+        block.append(run, "Stopped.");
+        output.push(block.close(run));
+    }
+    true
+}
+
+/// The last few things that were said, without steps and screens. The request
+/// at hand is not among them.
+fn said_before(history: &[Value], most: usize) -> Vec<(&'static str, String)> {
+    let now = history.iter().rposition(|m| m["role"] == "user" && !context::is_screen_message(m)).unwrap_or(0);
+    let mut all: Vec<(&'static str, String)> = history[..now].iter().rev()
+        .filter(|m| m["type"] == "message" && !context::is_screen_message(m))
+        .map(|m| (if m["role"] == "user" { "User" } else { "Ultron" }, context::message_text(m)))
+        .map(|(who, text)| (who, text.trim_start().trim_start_matches(VOICE).trim().to_string()))
+        .filter(|(_, text)| !text.is_empty())
+        .take(most).collect();
+    all.reverse();
+    all
+}
+
+/// How work on the screen by a model that sees it ended.
+enum Seen {
+    /// Finished or given up, and the user was told. True if it is all done.
+    Over(bool),
+    /// It is nothing to do on the screen.
+    Elsewhere,
+    /// There is no window to look at yet.
+    NoWindow,
+    /// No model that sees is left; this was done.
+    Blind(Vec<String>),
+}
+
+const BLIND: &str = "No AI that can see pictures answers right now, so I go on with the text I can read.";
+
+/// Tells the rest of Ultron that a model with eyes is at work.
+struct Eyes<'a>(&'a App);
+
+impl<'a> Eyes<'a> {
+    fn open(app: &'a App) -> Self {
+        app.pilot.by_eye(true);
+        Self(app)
+    }
+}
+
+impl Drop for Eyes<'_> {
+    fn drop(&mut self) {
+        self.0.pilot.by_eye(false);
+    }
+}
+
+/// The next step from a model that sees. Free models are often busy for a few
+/// seconds only.
+async fn next_step(app: &App, question: &Value, avoid: &[ModelSlot]) -> Option<(ModelSlot, String)> {
+    for pause in [0, 4, 10] {
+        tokio::time::sleep(Duration::from_secs(pause)).await;
+        if crate::takeover::stopped() {
+            return None;
+        }
+        let mut tried: Vec<ModelSlot> = if pause == 0 { avoid.to_vec() } else { Vec::new() };
+        let found = lineup::look(app, question, &mut tried).await;
+        if found.is_some() || tried.is_empty() {
+            return found;
+        }
+    }
+    None
+}
+
+/// What a sentence is about, by the quickest model and without the screen.
+async fn about(app: &App, task: &str, before: &str, front: &str) -> brain::About {
+    if brain::About::is_clear(task) {
+        return brain::About::Screen;
+    }
+    let since = Instant::now();
+    let request = json!([{"role": "user", "content": brain::About::question(task, before, front)}]);
+    let said = lineup::sort(app, &request).await.unwrap_or_default();
+    let about = brain::About::read(&said);
+    println!("it is about {} ({:.1}s)", match about { brain::About::Screen => "the screen", brain::About::Keep(_) => "something to remember", brain::About::Talk => "talk" }, since.elapsed().as_secs_f32());
+    about
+}
+
+/// Does a task on the screen the way a person does it: understand it, look at the
+/// screen, make a plan, click the exact place, look again. What can be done
+/// without a new look, such as the next box of a form, follows at once. `before`
+/// was said earlier, `begun` was done already.
+#[allow(clippy::too_many_arguments)]
+async fn by_sight(app: &App, run: &Run, turn: &Turn, info: &TurnInfo<'_>, output: &mut Vec<Value>, task: &str, before: &str, begun: Vec<String>) -> Seen {
+    let _eyes = Eyes::open(app);
+    let all = Instant::now();
+    let mut mind = brain::Mind::new(task, begun).after(before.to_string());
+    let say = |output: &mut Vec<Value>, text: &str| {
+        println!("the task took {:.1}s: {}", all.elapsed().as_secs_f32(), context::clip(text, 60));
+        let mut block = Block::open(run, "message", info.metadata(output.len()));
+        block.append(run, text);
+        output.push(block.close(run));
+        save(app, &turn.chat_id, output);
+    };
+    let mut trouble: Option<String> = None;
+    let (mut unread, mut avoid, mut clicked) = (0, Vec::new(), None);
+    // The web is asked beside the work; nobody waits for it.
+    let mut web: Option<tokio::task::JoinHandle<Option<String>>> = None;
+    for n in 0..brain::MOST {
+        let since = Instant::now();
+        let first = n == 0 && mind.done().is_empty();
+        let sight = match app.pilot.sight(&app.desktop, first, clicked, task).await {
+            Ok(sight) => sight,
+            Err(why) if mind.done().is_empty() => {
+                println!("no screenshot: {}", context::clip(&why, 80));
+                return Seen::NoWindow;
+            }
+            Err(why) => {
+                say(output, &format!("{} I can't see the window any more: {why}", mind.gave_up()));
+                return Seen::Over(false);
+            }
+        };
+        let looked = since.elapsed();
+        if crate::takeover::stopped() {
+            say(output, "Stopped.");
+            return Seen::Over(false);
+        }
+        // The one thing that was to be made is there: nobody has to be asked.
+        if let Some(text) = mind.is_over(&sight.read) {
+            say(output, &text);
+            return Seen::Over(true);
+        }
+        if first && research::is_worth_it(task) {
+            let query = research::query(task, &app.pilot.at().0);
+            match research::known_notes(&query) {
+                Some(notes) => mind.note_from_web(notes),
+                None => web = Some(tokio::spawn(async move { research::notes(&query).await })),
+            }
+        }
+        if web.as_ref().is_some_and(|w| w.is_finished())
+            && let Some(found) = web.take()
+            && let Ok(Some(notes)) = found.await
+        {
+            println!("the web was read beside it");
+            mind.note_from_web(notes);
+        }
+        let question = mind.question(&sight, trouble.as_deref());
+        let step = next_step(app, &question, &avoid);
+        let found = if first {
+            // Both are asked at once, so this takes no time.
+            let about = about(app, task, before, &sight.title);
+            tokio::pin!(step, about);
+            let (found, about) = tokio::select! {
+                about = &mut about => (None, about),
+                found = &mut step => (Some(found), tokio::time::timeout(Duration::from_millis(1_500), &mut about).await.unwrap_or(brain::About::Screen)),
+            };
+            match about {
+                brain::About::Talk => return Seen::Elsewhere,
+                brain::About::Keep(note) => {
+                    done_alone(run, info, output, "remember", &json!({"note": note}), crate::memory::keep(&app.tools.workspace, &crate::memory::Told::Note(note.trim_end_matches('.').to_string())));
+                    save(app, &turn.chat_id, output);
+                    return Seen::Over(false);
+                }
+                brain::About::Screen => {}
+            }
+            match found {
+                Some(found) => found,
+                None => step.await,
+            }
+        } else {
+            step.await
+        };
+        if crate::takeover::stopped() {
+            say(output, "Stopped.");
+            return Seen::Over(false);
+        }
+        let Some((slot, answer)) = found else {
+            println!("no model that sees is left");
+            say(output, BLIND);
+            return Seen::Blind(mind.done().to_vec());
+        };
+        let decided = since.elapsed();
+        let decision = match brain::read(&answer) {
+            Ok(decision) => decision,
+            Err(why) => {
+                println!("look {}: {} gave no usable answer ({why})", n + 1, slot.model);
+                (unread, trouble) = (unread + 1, Some(why));
+                avoid.push(slot);
+                if unread >= 6 {
+                    say(output, BLIND);
+                    return Seen::Blind(mind.done().to_vec());
+                }
+                continue;
+            }
+        };
+        (trouble, unread) = (None, 0);
+        avoid.clear();
+        mind.decided(&decision);
+        if first && !decision.asks.is_empty() {
+            println!("understood in {:.1}s", since.elapsed().as_secs_f32());
+        }
+        let line = |did: &str, took: Duration| println!("look {}: screenshot {:.1}s, {} {:.1}s, {did} {:.1}s", n + 1, looked.as_secs_f32(), slot.model, (decided - looked).as_secs_f32(), took.as_secs_f32());
+        let todo = match &decision.next {
+            brain::Next::Do(todo) => todo.clone(),
+            brain::Next::Other if mind.done().is_empty() => return Seen::Elsewhere,
+            brain::Next::Ask(why) if !why.is_empty() => {
+                say(output, why);
+                return Seen::Over(false);
+            }
+            brain::Next::Done(said) => match mind.is_the_end(&decision, &sight.read) {
+                _ if mind.done().is_empty() => {
+                    say(output, if said.is_empty() { "That is done already." } else { said });
+                    return Seen::Over(true);
+                }
+                brain::End::Yes => {
+                    line("done", Duration::ZERO);
+                    say(output, if said.is_empty() { "Done." } else { said });
+                    return Seen::Over(true);
+                }
+                brain::End::Missing(parts) => {
+                    line("parts are missing", Duration::ZERO);
+                    let parts = if parts.is_empty() { "I could not make sure that every part is done.".into() } else { format!("Not done: {}.", parts.join("; ")) };
+                    say(output, &format!("I did not get everything done. {parts}"));
+                    return Seen::Over(false);
+                }
+                brain::End::Check => {
+                    line("checks the end", Duration::ZERO);
+                    continue;
+                }
+            },
+            _ => {
+                trouble = Some("say in \"say\" what the user has to do".into());
+                avoid.push(slot);
+                continue;
+            }
+        };
+        let todo = mind.without_enter(todo, decision.step, &sight.read);
+        if let Some(why) = mind.is_double(&todo, &sight.read) {
+            line("would do it twice", Duration::ZERO);
+            if let Some((text, all)) = mind.is_finished(&sight.read) {
+                say(output, &text);
+                return Seen::Over(all);
+            }
+            trouble = Some(why);
+            continue;
+        }
+        if let Some(why) = mind.is_strange(&todo, &sight.read) {
+            line("that is not from the user", Duration::ZERO);
+            trouble = Some(why);
+            continue;
+        }
+        let mut row = vec![todo];
+        row.extend(decision.then.iter().cloned());
+        let mut did = 0;
+        for (k, todo) in row.iter().enumerate() {
+            // The first was looked at by the model. The next follow only if the
+            // screen is still as it saw it.
+            if k > 0 {
+                let goes_on = brain::Mind::may_follow(todo, &row[0], k - 1) && mind.is_double(todo, &sight.read).is_none() && mind.is_strange(todo, &sight.read).is_none() && app.pilot.is_still(&row[k - 1]).await;
+                if !goes_on {
+                    break;
+                }
+            }
+            let todo = if k > 0 { mind.without_enter(todo.clone(), decision.step + k, &sight.read) } else { todo.clone() };
+            let step = if k == 0 { mind.step_of(decision.step) } else { brain::Mind::next_in_words(&todo) };
+            let result = match mind.is_useless(&todo) {
+                Some(why) => Err(why),
+                None => app.pilot.carry_out(app, &turn.session_id, &todo, k + 1 < row.len()).await,
+            };
+            if crate::takeover::stopped() {
+                say(output, "Stopped.");
+                return Seen::Over(false);
+            }
+            let shown = result.as_ref().map_or_else(|_| step.clone(), |done| done.said.split(" (if ").next().and_then(|s| s.split(" (it is only the heading").next()).unwrap_or_default().to_string());
+            let call = ToolCall { id: format!("call_{}", uuid::Uuid::new_v4().simple()), name: pilot::ACT.into(), arguments: json!({"command": shown, "step": step}).to_string(), signature: String::new() };
+            output.push(tool_request(run, info, output.len(), &call));
+            let plan = mind.plan().iter().enumerate().map(|(n, p)| format!("{}. {p}", n + 1)).collect::<Vec<_>>().join("\n");
+            let asks = if first && k == 0 && !decision.asks.is_empty() { format!("Understood: {}\n\n", decision.asks) } else { String::new() };
+            let told = match &result {
+                Ok(done) => Ok(format!("done: {}{}\n\n{asks}{step}\n\nThe plan:\n{plan}", done.said, if done.changed { "" } else { " (nothing on the screen changed after it)" })),
+                Err(why) => Err(format!("FAILED: {why}\n\n{asks}{step}\n\nThe plan:\n{plan}")),
+            };
+            output.push(tool_result(run, info, output.len(), &call, told));
+            save(app, &turn.chat_id, output);
+            clicked = result.as_ref().ok().and_then(|done| done.at);
+            mind.did(&todo, &result);
+            did += 1;
+            if let Err(why) = &result
+                && why.contains(crate::gate::What::Message.untold().as_str())
+            {
+                line("nobody is written to unasked", since.elapsed() - decided);
+                say(output, "I stopped, because that would have written to a person, and you did not ask for it. Tell me again what I should do.");
+                return Seen::Over(false);
+            }
+            if !matches!(&result, Ok(done) if done.changed) {
+                break;
+            }
+        }
+        line(&format!("{did} of {} steps", row.len()), since.elapsed() - decided);
+        if mind.is_hopeless() {
+            break;
+        }
+        if mind.is_stuck() {
+            println!("{} gets nowhere; another model looks", slot.model);
+            avoid.push(slot);
+        }
+    }
+    say(output, &mind.gave_up());
+    Seen::Over(false)
+}
+
 /// Does the steps of a routine that need no model. What is left is returned
 /// for one; None if all of it is done or the user stopped it.
 async fn routine_steps(app: &App, run: &Run, turn: &Turn, info: &TurnInfo<'_>, output: &mut Vec<Value>, routine: &routines::Routine) -> Option<String> {
@@ -1003,11 +1531,17 @@ async fn routine_steps(app: &App, run: &Run, turn: &Turn, info: &TurnInfo<'_>, o
                     continue;
                 }
                 app.pilot.ready().await;
+                app.pilot.fresh();
                 let args = json!({"commands": commands, "app": name});
                 let result = app.pilot.run(app, &turn.session_id, pilot::ACT, &args).await;
                 // The act tool stops at the first line that fails and says so.
                 let result = result.and_then(|said| if said.contains("FAILED") { Err(said) } else { Ok(format!("Done in {name}.")) });
                 vec![(pilot::ACT, args, result)]
+            }
+            routines::Step::Open { open } => {
+                let args = json!({"what": open});
+                let result = app.pilot.run(app, &turn.session_id, pilot::OPEN, &args).await;
+                vec![(pilot::OPEN, args, result.map(|said| said.lines().next().unwrap_or_default().to_string()))]
             }
             routines::Step::Say(text) => {
                 if let Some(own::Own::Done(tool, args, result)) = Box::pin(own::answer(app, text)).await {
@@ -1059,7 +1593,7 @@ async fn instantly(app: &App, run: &Run, turn: &Turn, info: &TurnInfo<'_>, outpu
         return false;
     }
     let said = turn.text.trim().strip_prefix(VOICE).unwrap_or(&turn.text);
-    let Some(steps) = instant::read_all(said) else { return false };
+    let Some(steps) = instant::read_all(said).or_else(|| Some(vec![instant::bare(said)?])) else { return false };
     let mut answers: Vec<String> = Vec::new();
     for (at, step) in steps.iter().enumerate() {
         if crate::takeover::stopped() {

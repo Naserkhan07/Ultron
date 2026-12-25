@@ -9,7 +9,8 @@ import { api } from "../api";
 
 type Reminder = { id: string; kind: string; text: string; when: string; repeats: boolean };
 type Routine = { name: string; steps: string[]; learned: boolean };
-type Day = { reminders: Reminder[]; routines: Routine[]; watching: boolean; learned: boolean; city: string | null };
+type Task = { name: string; steps: string[] };
+type Day = { reminders: Reminder[]; routines: Routine[]; tasks?: Task[]; watching: boolean; learned: boolean; city: string | null };
 
 const ICONS: Record<string, typeof BellIcon> = { alarm: AlarmClockIcon, timer: TimerIcon, briefing: NewspaperIcon };
 
@@ -165,6 +166,36 @@ export function DayPage() {
               Save routine
             </Button>
           </form>
+        </Section>
+
+        <Section
+          title="Learned tasks"
+          about="When a task of several steps has worked, Ultron remembers the steps and repeats them next time without asking a model. If one stops working, it is worked out anew."
+        >
+          <ul>
+            {day.tasks?.map((t) => (
+              <li key={t.name} className={rowClass}>
+                <details className="min-w-0 flex-1">
+                  <summary className="cursor-pointer break-words">{t.name}</summary>
+                  <ol className="text-muted-foreground mt-1 list-decimal pl-4 text-xs leading-relaxed break-words">
+                    {t.steps.map((s, i) => (
+                      <li key={i}>{s}</li>
+                    ))}
+                  </ol>
+                </details>
+                <button
+                  type="button"
+                  className={iconButton}
+                  disabled={busy}
+                  aria-label={`Forget ${t.name}`}
+                  onClick={() => void change(() => api("/day/tasks/forget", "POST", { name: t.name }))}
+                >
+                  <Trash2Icon className="size-3.5" />
+                </button>
+              </li>
+            ))}
+          </ul>
+          {day.tasks?.length ? null : <p className="text-muted-foreground text-sm">Nothing learned yet.</p>}
         </Section>
       </div>
     </div>

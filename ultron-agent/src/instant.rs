@@ -18,6 +18,8 @@ pub enum Intent {
     Window { what: &'static str, app: String },
     /// Click something by what it is called, or without a name where the mouse is.
     Click { how: Click, what: String },
+    /// Only the name of something. It is clicked if just that is on the screen.
+    Named(String),
     /// Rest the mouse on something.
     Hover(String),
     /// Move the mouse by so many pixels.
@@ -119,7 +121,7 @@ static WINDOW: LazyLock<Regex> = LazyLock::new(|| {
 
 const CLICKS: &str = r"double[\s-]*click|right[\s-]*click|left[\s-]*click|click|tap";
 static CLICK: LazyLock<Regex> = LazyLock::new(|| {
-    re(&format!(r"^(?P<how>{CLICKS}|press|push|hit)(?:\s+(?:on|at))?(?:\s+(?:the|my|this|that))?\s+(?P<what>.+)$"))
+    re(&format!(r"^(?P<how>{CLICKS}|press|push|hit|select|choose)(?:\s+(?:on|at))?(?:\s+(?:the|my|this|that))?\s+(?P<what>.+)$"))
 });
 static CLICK_HINDI: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(r"^(?P<what>.+?)(?:\s+(?:pe|par|per|ko))?\s+(?:(?P<how>{CLICKS}|press)\s+(?:karo|karna|kar\s*do|kar\s*de|kijiye)|daba\s*o|daba\s*do)$"))
@@ -140,17 +142,47 @@ static SPOT: LazyLock<Regex> = LazyLock::new(|| {
 /// More than one thing to do, or something that has to be worked out.
 static SEVERAL: LazyLock<Regex> = LazyLock::new(|| re(r"\b(?:and|then|after|before|until|which|if|aur|phir)\b|[,;:]|[.!?]\s"));
 
+/// "Clikc on Edit": click, typed in a hurry. What is to be written stays.
+fn typed_well(text: &str) -> std::borrow::Cow<'_, str> {
+    static CLICK_MISTYPED: LazyLock<Regex> =
+        LazyLock::new(|| re(r"\b(?:clikc|clcik|cilck|lcick|ckick|clikck|clikk|clik|clic|klick|clck|cick|cllick|cliick|clickk|clicck|clicl)\b"));
+    static WRITES: LazyLock<Regex> = LazyLock::new(|| re(r"\b(?:type|write|search|google|send|likh\w*)\b"));
+    if WRITES.is_match(text) { text.into() } else { CLICK_MISTYPED.replace_all(text, "click") }
+}
+
+/// A name and nothing else, such as "edit" or "work items please". None for
+/// small talk, a question, or anything with a verb that is no name.
+pub fn bare(text: &str) -> Option<Intent> {
+    static TALK: LazyLock<Regex> = LazyLock::new(|| {
+        re(concat!(
+            r"^(?:yes|yeah|yep|yup|no|nope|nah|ok|okay|sure|fine|good|great|nice|cool|wow|thanks?|thank\s+you|hello|hi|hey|bye|stop|wait|continue|go\s+on|again|help|",
+            r"haan?|nahi|theek|accha|shukriya|sorry|please|really|right|correct|wrong|done|test|testing|ultron|both|all|none|first|second|third|last|one|two|three)\b|",
+            r"^(?:what|who|why|how|when|where|which|is|are|do|does|did|can|could|would|should|will|tell|say|explain|give|find|check|look|see|let|i|you|we|it|this|that|my|me)\b|\?"
+        ))
+    });
+    let text = POLITE.replace(text.trim(), "").into_owned();
+    let text = AFTER.replace(text.trim_end_matches(['.', '!', ' ']), "").trim().to_string();
+    let fits = (2..=40).contains(&text.chars().count()) && text.split_whitespace().count() <= 4 && !SEVERAL.is_match(&text);
+    (fits && !TALK.is_match(&text) && !is_command(&text)).then_some(Intent::Named(text))
+}
+
 /// Whether something is to be done, not only answered.
 pub fn is_command(text: &str) -> bool {
     static DO: LazyLock<Regex> = LazyLock::new(|| {
         re(concat!(
-            r"^(?:(?:completely|then|go\s+and)\s+)?(?:open|close|quit|exit|launch|start|stop|switch|change|set|turn|click|tap|press|push|hit|type|write|enter|paste|copy|cut|",
+            r"^(?:(?:completely|then|go\s+and)\s+)?(?:open|close|quit|exit|launch|start|stop|switch|change|set|turn|fill|tick|untick|uncheck|submit|click|tap|press|push|hit|type|write|enter|paste|copy|cut|",
             r"select|choose|scroll|minimi[sz]e|maximi[sz]e|restore|move|drag|resize|play|pause|skip|mute|unmute|increase|decrease|lower|raise|search|",
             r"go|clear|delete|remove|save|send|reply|rename|create|make|draw|download|install|uninstall|refresh|reload|zoom|log|sign|join|call|put|add|undo|redo|show|bring)\b",
             r"|\b(?:karo|kar\s*do|kardo|kholo|khol\s*do|band|chalao|chala\s*do|likho|bhejo|dabao|hatao|dikhao)\b"
         ))
     });
-    DO.is_match(POLITE.replace(text.trim(), "").trim())
+    DO.is_match(POLITE.replace(typed_well(text).trim(), "").trim())
+}
+
+/// Whether a command begins with opening something.
+pub fn is_opening(text: &str) -> bool {
+    static OPENS: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:open|launch|start|go\s+to|bring|show|play|search)\b|\b(?:kholo|khol\s*do|chalao|chala\s*do)\b"));
+    OPENS.is_match(POLITE.replace(typed_well(text).trim(), "").trim())
 }
 
 /// Whether a command wants something done inside an app, so that opening the
@@ -158,7 +190,7 @@ pub fn is_command(text: &str) -> bool {
 pub fn is_inside_an_app(text: &str) -> bool {
     static INSIDE: LazyLock<Regex> = LazyLock::new(|| {
         re(concat!(
-            r"^(?:(?:completely|then|now|go\s+and)\s+)?(?:close|quit|exit|stop|switch|change|set|turn|click|tap|press|push|hit|type|write|enter|paste|copy|cut|select|choose|scroll|",
+            r"^(?:(?:completely|then|now|go\s+and)\s+)?(?:close|quit|exit|stop|switch|change|set|turn|fill|tick|untick|uncheck|submit|click|tap|press|push|hit|type|write|enter|paste|copy|cut|select|choose|scroll|",
             r"minimi[sz]e|maximi[sz]e|restore|move|drag|resize|pause|skip|mute|unmute|increase|decrease|lower|raise|go\s+back|clear|delete|remove|save|send|reply|rename|",
             r"refresh|reload|zoom|add|undo|redo)\b"
         ))
@@ -242,6 +274,7 @@ static BETWEEN: LazyLock<Regex> = LazyLock::new(|| {
 
 /// A request of one or more plain steps, or None if any of it needs a model.
 pub fn read_all(text: &str) -> Option<Vec<Intent>> {
+    let text = &*typed_well(text);
     let tidy = POLITE.replace(text.trim(), "").into_owned();
     if let Some(m) = IN_APP.captures(&tidy) {
         return read_all(&format!("open {} and {}", &m["app"], &m["b"]));
@@ -274,7 +307,12 @@ pub fn read_all(text: &str) -> Option<Vec<Intent>> {
             at += 1;
             continue;
         }
-        let (to, step) = (at + 1..=parts).rev().find_map(|to| read(&text[cuts[at].1..cuts[to].0]).map(|step| (to, step)))?;
+        // "Click A, B and then C": the names after the first are clicked too.
+        let one_more = || match (steps.last(), bare(&text[cuts[at].1..cuts[at + 1].0])) {
+            (Some(Intent::Click { how, what }), Some(Intent::Named(name))) if !what.is_empty() => Some((at + 1, Intent::Click { how: *how, what: name })),
+            _ => None,
+        };
+        let (to, step) = (at + 1..=parts).rev().find_map(|to| read(&text[cuts[at].1..cuts[to].0]).map(|step| (to, step))).or_else(one_more)?;
         // "Minimize Brave, minimize it" is one wish, said twice.
         let again = matches!((steps.last(), &step), (Some(Intent::Window { what: before, .. }), Intent::Window { what, app }) if before == what && app.is_empty());
         if !again {
@@ -622,6 +660,26 @@ pub fn read(text: &str) -> Option<Intent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clicks_said_in_everyday_words() {
+        let click = |what: &str| Intent::Click { how: Click::Left, what: what.into() };
+        for (said, wanted) in [
+            ("clikc on requirement", vec![click("requirement")]),
+            ("select test run", vec![click("test run")]),
+            ("click on report and then edit", vec![click("report"), click("edit")]),
+            ("click requirement, work items and edit", vec![click("requirement"), click("work items"), click("edit")]),
+        ] {
+            assert_eq!(read_all(said), Some(wanted), "{said}");
+        }
+        assert_eq!(read_all("click on login and tell me what it says"), None);
+        assert_eq!(read_all("select all"), read_all("select everything"));
+        assert_eq!(bare("edit"), Some(Intent::Named("edit".into())));
+        assert_eq!(bare("Work items please"), Some(Intent::Named("Work items".into())));
+        for talk in ["yes", "ok", "thanks", "hello ultron", "what is this", "send", "delete it", "how are you?", "explain work items"] {
+            assert_eq!(bare(talk), None, "{talk}");
+        }
+    }
 
     #[test]
     fn tells_a_command_from_a_question() {

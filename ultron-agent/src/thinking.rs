@@ -82,7 +82,7 @@ impl Thinking {
 }
 
 /// How to tell a provider to think or not to.
-fn wish(base: &str, think: bool) -> Value {
+pub(crate) fn wish(base: &str, think: bool) -> Value {
     let host = reqwest::Url::parse(base).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
     let at = |site: &str| host == site || host.ends_with(&format!(".{site}"));
     if at("openrouter.ai") || at("kilo.ai") {

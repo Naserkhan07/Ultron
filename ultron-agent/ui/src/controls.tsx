@@ -59,6 +59,8 @@ function FreeAccounts() {
   const [key, setKey] = useState("");
   const [account, setAccount] = useState("");
   const [saving, setSaving] = useState(false);
+  const [offers, setOffers] = useState("");
+  useEffect(() => void api<{ said: string }>("/free-offers").then((o) => setOffers(o.said), () => {}), []);
   useEffect(() => void api<Account[]>("/free-accounts").then(setAccounts, () => {}), []);
 
   const save = async (id: string, api_key: string) => {
@@ -82,6 +84,7 @@ function FreeAccounts() {
       <p className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
         Ultron switches between free models by itself. Every free account you add here makes it less likely to run out.
       </p>
+      {offers ? <p className="text-muted-foreground mt-2 text-xs leading-relaxed">Checked every day: {offers}</p> : null}
       <ul className="mt-2">
         {accounts.map((a) => (
           <li key={a.id} className="border-foreground/10 border-t py-2 first:border-t-0">

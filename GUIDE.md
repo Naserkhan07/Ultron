@@ -23,7 +23,12 @@ Open **Voice Mode** from the sidebar or with `Alt+Shift+V`, and just talk.
 | Leave | Press `Esc`. |
 
 
-Ultron is another character every 5 seconds. It holds a hand to its ear while it listens, and has its own moves for thinking, speaking, working, looking at the screen and waiting.
+Ultron is another character every 5 seconds, and there are 138 of them: animals such as a fox, a dragon and an owl, a galaxy and a volcano,
+robots and an astronaut, a wizard and a knight, food such as a burger and bubble tea, and more. It holds a hand to its ear while it listens.
+
+It has 160 animations. With nothing to do it plays the guitar, juggles, goes fishing, pulls a rabbit out of a hat, turns a somersault,
+waters a plant or raises its hat, and at least 60 others come before one is back. While it thinks a light bulb goes on, while it works it
+hammers, types on a laptop or turns gears, and when a task is done it lifts a trophy. Speak, and it stops at once and listens.
 
 ### The floating face
 
@@ -95,8 +100,79 @@ These are worked out step by step:
 - "Go to Wikipedia, search for Alan Turing, and tell me when he was born."
 - "Find every PDF in my Documents folder."
 - "Remember that I like short answers."
+- "When I say good night, answer sleep well." Ultron keeps this at once and always answers so.
 - "Plan a small project to learn Rust, and ask the critic to review the plan."
 - "Ask three models which laptop is better for programming, and combine the answers."
+
+## Websites
+
+Ultron works only in your own browser (Brave, Chrome, Edge and others), where you are signed in; it has none of its own.
+
+It sees the page, and every other app, in a screenshot. The text, the icons and their exact place are read on your PC;
+for a bigger task an AI looks at the picture too (see below). Just before a click it checks that the right thing is still there. If something is not in view on a page, it
+scrolls to look for it.
+
+The screenshot is the whole screen: the app in front from edge to edge with its open menus, and the Windows taskbar below
+it. One pixel in it is one pixel on your screen, at any display scaling, so a place found in it is the place that gets
+clicked. If the app and the taskbar have a button of the same name, such as "Search", the app's is meant. Other apps that
+stand beside the one in front are not read, and what a small window on top hides is left out. If other windows cover the
+app, its window is pictured on its own.
+
+After every click it waits for the answer, takes a new screenshot and only then makes the next click. If nothing at all
+happened, it tries once more; what saves, sends or deletes is never clicked twice. If still nothing happens, it stops and says so.
+
+For a bigger task Ultron also looks up how it is done. The web is searched while it already works, so nobody waits for it. Only
+the kind of task and the name of the app or website are searched for ("how to create a work item in polarion"). Names and
+texts to be written are left out as far as Ultron can tell them apart. What the screen shows always counts more than what the web says.
+
+A bigger task, such as "create a work item named door sensor", is done by an AI that sees pictures:
+
+1. First it makes sure what you want. A quick AI judges your words alone, without the screen: is this something to do on the
+   screen, something to remember, or just talk? Text that stands on the screen, such as an old chat, is never taken for your request.
+2. Another AI gets the real screenshot and your words, and writes down the whole task click by click.
+3. It gives the exact place of the first click. If the text read there is another one, nothing is clicked and it looks again.
+4. What it can see already, such as the next boxes of a form, it gives in the same answer. Ultron still takes a screenshot after
+   every single step, and goes on only if the page is as expected. Otherwise, and before anything is saved or sent in a
+   form with several boxes, the AI looks at a new screenshot first.
+5. This goes on until every part is done. At the end it must name the step that did each part of your sentence; if one is
+   missing it goes on, or tells you what is not done. Something new has to be seen with its name before it counts as saved, and it is
+   never made a second time on a guess.
+
+It understands a word that was misheard ("creative work item"), uses the help a page shows ("Click New to create a
+Document"), and chooses the type itself if you leave it open. One look takes about 4 to 6 seconds, most of it the
+free AI's answer; a new work item takes about half a minute, a new document with text about a minute. If no AI that sees answers,
+Ultron says so and goes on with the text it can read.
+
+**These screenshots go to a free AI provider, mostly Google, which may keep them.** They show the app in front and the
+taskbar, not your other windows. Do not give Ultron tasks on confidential pages, such as those of a customer. Models that
+point most exactly are asked first: Gemini Flash-Lite. For that, add a free Google key in Settings.
+
+What it types has to show up in the box, or it tries another way. A box of one line is filled anew; in a document or a large
+box your text stays and the new one gets its own line. If it lands in a wrong line, Ultron takes it back and aims again. For the end of a long document it goes there first.
+It types into a chat with other people only if you asked for that. When a dialog is open, it looks
+only at the dialog, and a click that did nothing is not repeated. This is slower than many clicks at once, but it clicks the right thing.
+
+- "Click on Work Items", "click the second Edit", "write door sensor in Title"
+- Shorter works too: "edit", "requirement", "select test run", "open reports", "click A, B and then C", "Edit pe click karo".
+  A bare "send", "save" or "delete" never clicks something by its name; say "click on Delete" for that.
+- Passwords, codes and card numbers you always fill in yourself.
+- Buttons that are only an icon get their name from a vision model on your PC, if you have
+  [Ollama](https://ollama.com) with a model that can see pictures, such as `qwen3.5:2b`. It learns a few icons after each
+  look, so a new app is known better the second time. Until then, Ultron rests the mouse on an icon to read its tip.
+- Small print can be misread. A wrong letter is forgiven, a wrong number never: NAD-500 is not NAD-540.
+
+## It learns from its own work
+
+When a task of several steps has worked, Ultron remembers the steps. Ask for it again and it repeats them
+without asking a model. The words you gave it may change: after "make a system requirement named brakes" it also
+knows "make a system requirement named door sensor".
+
+- "What have you learned?" lists the tasks. They are also under **Reminders & routines**.
+- "That was wrong" makes it forget the way it just did something. "Forget everything you learned" clears all.
+- If a remembered way stops working, Ultron forgets it and works the task out anew.
+
+It only remembers tasks that went through cleanly, never ones about "the latest mail" or "today", which
+are different each time. What it learned stays on your PC.
 
 ## Put the whole team on a goal
 
@@ -161,6 +237,10 @@ follow the link to get your free key, and paste it. Keys are stored encrypted on
 | ModelScope, Gonka Broker, AxForge | An identity check, a phone number, or a card that is not charged |
 
 Free providers may keep or learn from what you send. Read their terms before you share anything private.
+
+Once a day Ultron reads a public list of free offers. "Any new free models?" tells you what is new and what has
+ended. New models at a provider you already use join the line by themselves, but only if that provider is known to need
+no bank card.
 
 ### Use a server of your own
 
@@ -229,5 +309,5 @@ If it ignores you too often ("Not your voice, ignored"), click **Learn again** a
 | The microphone does not open | Allow it in Windows Settings > Privacy & security > Microphone. |
 | "Not running" in the sidebar | Close the window and open `Start Ultron.cmd` again. The log is in `%USERPROFILE%\.ultron\ultron.log`. |
 | It stopped halfway | You turned to another window, or said no to a step. Ask it to go on. |
-| A website wants a sign-in | Ultron works on websites in its own browser window. Sign in there yourself once. |
+| A website wants a sign-in | Sign in yourself in your browser, then ask again. |
 | It does the wrong thing | Small free models make mistakes. Ask again in other words, or one step at a time. |

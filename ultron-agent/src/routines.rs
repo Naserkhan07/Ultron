@@ -17,6 +17,8 @@ pub enum Step {
     Say(String),
     /// Commands for the `act` tool in one app.
     Act { app: String, commands: Vec<String> },
+    /// Anything the `open` tool opens.
+    Open { open: String },
 }
 
 impl Step {
@@ -24,6 +26,7 @@ impl Step {
         match self {
             Self::Say(text) => text.clone(),
             Self::Act { app, commands } => format!("in {app}: {}", commands.join(", ")),
+            Self::Open { open } => format!("open {open}"),
         }
     }
 }
@@ -40,7 +43,7 @@ pub struct Routines {
 }
 
 /// Letters and digits only, so that a comma heard or not makes no difference.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>().join(" ")
 }
 

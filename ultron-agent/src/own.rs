@@ -9,7 +9,7 @@ use chrono::Local;
 use regex::Regex;
 use serde_json::{Value, json};
 
-use crate::{App, api::{AppState, fail}, briefing, care, hinglish, planner::{self, Kind, When}, routines::{self, Routine, Step}};
+use crate::{App, api::{AppState, fail}, briefing, care, hinglish, memory, offers, planner::{self, Kind, When}, routines::{self, Routine, Step}};
 
 pub const REMINDER: &str = "reminder";
 pub const ROUTINE: &str = "routine";
@@ -125,7 +125,7 @@ fn learned(app: &App, name: Option<&str>) -> Result<String, String> {
         app.watcher.forget();
         return Err(format!("I saw nothing that I could learn.{remark}"));
     }
-    let count: usize = steps.iter().map(|s| match s { Step::Say(_) => 0, Step::Act { commands, .. } => commands.len() }).sum();
+    let count: usize = steps.iter().map(|s| match s { Step::Say(_) | Step::Open { .. } => 0, Step::Act { commands, .. } => commands.len() }).sum();
     let Some(name) = name else {
         return Ok(format!("I learned {count} steps.{remark} What should I call it? Say \"call it\" and a name."));
     };
@@ -145,6 +145,18 @@ pub async fn answer(app: &App, said: &str) -> Option<Own> {
     let done = |tool: &'static str, args: Value, result: Result<String, String>| Some(Own::Done(tool, args, result));
     if let Some(routine) = app.routines.asked(said) {
         return Some(Own::Run(routine));
+    }
+    if let Some(answer) = memory::reply(&app.tools.workspace, said) {
+        return done("remember", json!({"said": said}), Ok(answer));
+    }
+    if let Some(told) = memory::told(said).filter(|t| *t != memory::Told::Before) {
+        return done("remember", json!({"note": said}), memory::keep(&app.tools.workspace, &told));
+    }
+    if let Some(result) = app.learned.answer(said) {
+        return done(ROUTINE, json!({"said": said}), result);
+    }
+    if offers::asks(said) {
+        return done("free_models", json!({"said": said}), Ok(offers::news(app)));
     }
     if let Some(wish) = routines::read(said) {
         let result = match wish {
@@ -275,7 +287,8 @@ fn view(app: &App) -> Value {
         "id": job["id"], "kind": job["meta"]["kind"], "text": job["text"], "when": When::Once(at).words(Local::now()), "repeats": job["schedule"]["type"] != "once",
     })).collect();
     let routines: Vec<Value> = app.routines.all().into_iter().map(|r| json!({"name": r.name, "steps": r.steps.iter().map(Step::words).collect::<Vec<_>>(), "learned": r.steps.iter().any(|s| matches!(s, Step::Act { .. }))})).collect();
-    json!({"reminders": reminders, "routines": routines, "watching": app.watcher.is_on(), "learned": app.watcher.has_something(), "city": app.home.city().map(|c| c.name)})
+    let tasks: Vec<Value> = app.learned.all().into_iter().rev().map(|w| json!({"name": w.asked, "steps": w.steps.iter().map(Step::words).collect::<Vec<_>>()})).collect();
+    json!({"reminders": reminders, "routines": routines, "tasks": tasks, "watching": app.watcher.is_on(), "learned": app.watcher.has_something(), "city": app.home.city().map(|c| c.name)})
 }
 
 async fn day(state: AppState) -> Json<Value> {
@@ -318,6 +331,17 @@ async fn drop_routine(state: AppState, Path(name): Path<String>) -> Response {
     }
 }
 
+async fn drop_task(state: AppState, Json(body): Json<Value>) -> Response {
+    if let Some(way) = state.0.learned.all().into_iter().find(|w| body["name"] == w.asked.as_str()) {
+        state.0.learned.forget(&way);
+    }
+    Json(view(&state.0)).into_response()
+}
+
+async fn free_offers(state: AppState) -> Json<Value> {
+    Json(json!({"said": offers::news(&state.0)}))
+}
+
 async fn hush(state: AppState) -> Json<Value> {
     Json(json!({"stopped": state.0.notices.hush()}))
 }
@@ -329,6 +353,8 @@ pub fn routes() -> Router<Arc<App>> {
         .route("/day/reminders/{id}", axum::routing::delete(drop_reminder))
         .route("/day/routines", put(save_routine))
         .route("/day/routines/{name}", axum::routing::delete(drop_routine))
+        .route("/day/tasks/forget", post(drop_task))
+        .route("/free-offers", get(free_offers))
         .route("/day/hush", post(hush))
 }
 

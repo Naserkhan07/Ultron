@@ -44,9 +44,6 @@ const DOING: Record<string, string> = {
   watch: "Watching the screen",
   act: "Working",
   draw: "Drawing",
-  browser: "On the web",
-  "browser axtree": "Reading the page",
-  "browser extract": "Reading the page",
   "web search": "Searching the web",
   "web fetch": "Reading a page",
   "read file": "Reading a file",
@@ -58,7 +55,7 @@ const DOING: Record<string, string> = {
 };
 
 /** The tools with which it looks or reads, and so does its face. */
-const LOOKING = new Set(["look", "see", "live", "watch", "browser axtree", "browser extract", "web fetch", "read file"]);
+const LOOKING = new Set(["look", "see", "live", "watch", "web fetch", "read file"]);
 
 const wordsOf = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}']+/gu) ?? [];
 

@@ -397,6 +397,19 @@ impl Opener {
         link(name).is_some() || self.app(name).is_some() || SITES.iter().any(|(site, ..)| *site == said) || folder(&said).is_some()
     }
 
+    /// Whether an app, site or address goes by just this name, or its name
+    /// begins or ends with it: "chrome" for Google Chrome. Not what only
+    /// sounds or looks a little like it.
+    pub fn is_called(&self, name: &str) -> bool {
+        let said = plain(name);
+        let whole = |app: &str| {
+            let app = plain(app);
+            app == said || app.starts_with(&format!("{said} ")) || app.ends_with(&format!(" {said}"))
+        };
+        link(name).is_some() || SITES.iter().any(|(site, ..)| *site == said) || ALSO.iter().any(|(short, _)| *short == said)
+            || self.app(name).is_some_and(|app| whole(app.name()))
+    }
+
     /// Whether an installed app is called this. A folder or a site is not one.
     pub fn is_app(&self, name: &str) -> bool {
         self.app(name).is_some()
@@ -453,10 +466,11 @@ impl Opener {
                 false => format!("{wanted} does not exist"),
             });
         }
-        if let Some(app) = self.app(wanted) {
+        let said = plain(wanted);
+        // "Documents" is the folder, not a scanner with that word in its name.
+        if let Some(app) = self.app(wanted).filter(|_| self.is_called(wanted) || folder(&said).is_none()) {
             return Ok(app);
         }
-        let said = plain(wanted);
         if let Some((_, name, url)) = SITES.iter().find(|(site, ..)| *site == said) {
             return Ok(Target::Link { name: name.to_string(), url: url.to_string() });
         }
