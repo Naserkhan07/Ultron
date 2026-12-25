@@ -3,11 +3,13 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Windows-10%20and%2011-0078D4?style=for-the-badge" alt="Windows: 10%20and%2011">
+  <img src="https://img.shields.io/badge/Windows-10%20and%2011-0078D4?style=for-the-badge" alt="Windows: 10 and 11">
   <img src="https://img.shields.io/badge/Rust-agent-CE422B?style=for-the-badge&logo=rust&logoColor=white" alt="Rust: agent">
   <img src="https://img.shields.io/badge/React-interface-087EA4?style=for-the-badge&logo=react&logoColor=white" alt="React: interface">
-  <img src="https://img.shields.io/badge/Speech-on%20your%20PC-8E2DE2?style=for-the-badge" alt="Speech: on%20your%20PC">
-  <img src="https://img.shields.io/badge/Licence-Apache%202.0-2E7D32?style=for-the-badge" alt="Licence: Apache%202.0">
+  <img src="https://img.shields.io/badge/Speech-on%20your%20PC-8E2DE2?style=for-the-badge" alt="Speech: on your PC">
+  <img src="https://img.shields.io/badge/Face-138%20characters-DD2476?style=for-the-badge" alt="Face: 138 characters">
+  <img src="https://img.shields.io/badge/Moves-160%20animations-B4530A?style=for-the-badge" alt="Moves: 160 animations">
+  <img src="https://img.shields.io/badge/Licence-Apache%202.0-2E7D32?style=for-the-badge" alt="Licence: Apache 2.0">
 </p>
 
 <p align="center">
@@ -17,6 +19,7 @@
 
 <p align="center">
   <a href="#-live-demos"><b>Live demos</b></a> ·
+  <a href="#-how-it-works-on-your-screen"><b>On your screen</b></a> ·
   <a href="#-everything-it-can-do"><b>Features</b></a> ·
   <a href="#-the-agent-team"><b>Agent team</b></a> ·
   <a href="#-install"><b>Install</b></a> ·
@@ -34,6 +37,15 @@
 ## 🎬 Live demos
 
 Recorded from the real app. Only the waiting is shortened.
+
+### 🎭 One Ultron, 138 characters
+
+It turns into somebody else every few seconds: animals, robots, planets, heroes, food. It has 160 animations, so while it waits it
+plays the guitar, goes fishing or pulls a rabbit out of a hat. Speak, and it stops at once and listens.
+
+<img src="assets/readme/faces.gif" width="100%" alt="Ten of the characters, each busy with something else: a fox plays the guitar, an astronaut holds a balloon, a wizard pulls a rabbit out of a hat, an owl reads, a cactus waters its flower. After five seconds each turns into another one">
+
+<p align="center"><sub>Ten of them side by side for this picture. In the app you see one at a time.</sub></p>
 
 ### 👂 "Hey Ultron"
 
@@ -61,6 +73,21 @@ Click the microphone and your words appear while you speak.
 
 <img src="assets/readme/line.svg" width="100%" height="4" alt="">
 
+## 📸 How it works on your screen
+
+Tell it what you want in any app or website, as you would tell a person. It looks, clicks once, and looks again.
+
+<img src="assets/readme/screen.svg" width="100%" alt="How a task is done: you say 'create a work item named door sensor'. Ultron takes a screenshot, an AI plans every click, it clicks the exact place, takes a new screenshot after every click, and checks every part before it says done">
+
+- **It sees what you see.** Only screenshots, in your own browser and apps. No hidden browser, no add-on.
+- **It aims well.** Text, icons and their exact place are read on your PC, and just before a click it checks that the right thing is still there.
+- **It keeps going until it is done.** After each click comes a new look. What saves, sends or deletes is never clicked twice.
+- **It looks up how it is done** on the web while it already works, so you do not wait.
+
+A new work item takes about half a minute, a new document with text about a minute. Most of that is the free AI's answer.
+
+<img src="assets/readme/line.svg" width="100%" height="4" alt="">
+
 ## ✨ Everything it can do
 
 ### 🎙️ Talk
@@ -78,11 +105,11 @@ Hands-free. It listens until you have finished, answers aloud, and listens again
 </td>
 <td width="50%" valign="top">
 
-<img src="assets/readme/icons/eye.svg" width="40" alt="">
+<img src="assets/readme/icons/sparkles.svg" width="40" alt="">
 
 **Floating face**
 
-`Ctrl+Shift+Space` from anywhere: its face floats over your other apps, so you can talk to Ultron while it works in them. Rather type? Click its pencil.
+`Ctrl+Shift+Space` from anywhere: its face floats over your other apps, so you can talk to Ultron while it works in them. Its window is only as big as its body. Rather type? Click its pencil.
 
 </td>
 </tr>
@@ -127,18 +154,18 @@ Switch it on in the settings and call it by name from any app. The microphone st
 
 **Browser and web**
 
-"Open my Gmail", "play Believer on YouTube". It reads pages, clicks, types, and pulls out text, links and tables.
+"Open my Gmail", "play Believer on YouTube". It works in your own browser, where you are signed in. It reads a screenshot of the page and clicks the exact place of what you named.
 
 </td>
 </tr>
 <tr>
 <td width="50%" valign="top">
 
-<img src="assets/readme/icons/eye.svg" width="40" alt="">
+<img src="assets/readme/icons/scan-eye.svg" width="40" alt="">
 
-**It sees the screen**
+**Whole tasks on the screen**
 
-Buttons, text and icons are found on your PC in about a third of a second, also in games and players. After every step it checks whether it worked.
+"Create a work item named door sensor and save it." An AI that sees pictures plans it and goes on, click by click, until every part is done. [See how](#-how-it-works-on-your-screen).
 
 </td>
 <td width="50%" valign="top">
@@ -241,6 +268,26 @@ Press **Escape twice** and Ultron lets go of the mouse and keyboard at once. Mov
 
 </td>
 </tr>
+<tr>
+<td width="50%" valign="top">
+
+<img src="assets/readme/icons/graduation-cap.svg" width="40" alt="">
+
+**It learns from its work**
+
+When a task of several steps has worked, it remembers the way and does it again without a model, also with another name in it. "That was wrong" makes it forget.
+
+</td>
+<td width="50%" valign="top">
+
+<img src="assets/readme/icons/gift.svg" width="40" alt="">
+
+**Fresh free models**
+
+Once a day it reads a public list of free offers. New models at a provider you use join the line by themselves, but only where no bank card is needed.
+
+</td>
+</tr>
 </table>
 
 **Also in the box:** memory it uses in later chats, live mode for long jobs on the screen, thinking you can switch on,
@@ -258,6 +305,9 @@ light and dark theme, and keyboard shortcuts for everything.
 | 📰 "Read the news" | Today's headlines, read aloud |
 | 🐢 "Mera laptop slow kyun hai" | What is using your processor and memory |
 | 🖱️ "Click the second Play" | The right button, even if several have the same name |
+| 🧾 "Create a work item named door sensor" | It clicks through the whole form in your browser and saves it |
+| 🎓 "What have you learned?" | The tasks it can now repeat by itself |
+| 🎁 "Any new free models?" | What is new and what has ended |
 | 📝 "Remember that I like short answers" | It does, in every later chat |
 | 🔋 "Hey Ultron, how much battery is left?" | The answer, spoken, from any app |
 
@@ -308,7 +358,6 @@ There is no ready-made download yet, so you build it once. You need Windows 10 o
 - [Rust](https://rustup.rs/), with the Visual Studio C++ build tools its installer offers
 - [Node.js](https://nodejs.org/) 22.12 or newer, only to build the interface
 - [WebView2](https://developer.microsoft.com/microsoft-edge/webview2/), already part of Windows 11
-- Chrome or Edge, for browser control
 
 In PowerShell:
 
@@ -353,8 +402,14 @@ fixing common problems.
 - **Clicks never ask**, also not on Send, Pay, Delete or Install. The models are told to press such a button only
   when you asked for it, but a model can be wrong, so watch it when money or other people are involved.
 - Opening and closing apps, moving the mouse, dragging and typing do not ask either, nor do sending a message, saving a memory
-  and taking a picture of the screen, **which goes to the AI provider that answers**. With the keyboard Ultron deletes
-  files or presses Enter on a payment page only if your own words asked for it.
+  and taking a picture of the screen, **which goes to the AI provider that answers**.
+- **While Ultron does a task on the screen, a screenshot of the app in front and the taskbar goes to a free AI provider
+  (mostly Google) after every click.** Free providers may keep it or learn from it, so do not give Ultron tasks on
+  confidential pages. Other windows are left out of the picture; their titles are sent.
+- For a bigger task it searches the web for how it is done. Only the kind of task and the name of the app or website are searched for;
+  names and texts of yours are left out as far as Ultron can tell them apart.
+- What it learned stays on your PC. "Forget everything you learned" deletes it.
+- With the keyboard Ultron deletes files or presses Enter on a payment page only if your own words asked for it.
 - Commands that only list files, programs or services do not ask. It still asks before it runs any other command, watches the screen live, or changes a file outside its own workspace.
   One "no" stops the rest of that request.
 - It never fills in passwords or card details, never types into a terminal, and cannot press its own
@@ -373,6 +428,8 @@ fixing common problems.
   [guide](GUIDE.md#better-speech-recognition). To answer aloud in Hindi it needs the newer voice, a separate download, see [Voice](ultron-agent/README.md#voice).
 - Other people or a TV near the microphone are picked up too, unless you teach Ultron your voice, see the
   [guide](GUIDE.md#only-your-voice). It ignores others who talk alone; when somebody talks over you it can still mix up words.
+- Tasks on the screen are as good as the free AI that looks at it: a free Google key in the settings makes them faster and more exact.
+  Small print can be misread.
 - Small free models sometimes misuse tools or get things wrong, and their drawings are often clumsy. Check what matters.
 - If all free models are used up, Ultron says when to ask again. More free accounts help.
 - Providers limit free use, for example by requests per day.
